@@ -53,6 +53,7 @@
  * is re-exported so the route imports its whole surface from one module.
  */
 import { RATING_ASK, resolveAiMode, type OrderFacts } from "./chat-ai.ts";
+import { deliveryByOrderId } from "./order-delivery.ts";
 export { resolveAiMode };
 
 /**
@@ -461,6 +462,23 @@ export const SWEEP_DEFAULTS: SweepOptions = {
   aiMode: "off",
 };
 
+/**
+ * Which page of conversations the sweep reads.
+ *
+ * `direction` MUST be "older". `FACT-V` 2026-12-05: with no cursor, Shopee's
+ * "latest" returns the OLDEST page — on this shop, conversations from June to
+ * 20 Oct 2026. Once the shop passed 50 conversations, every new chat fell off
+ * that page: the sweep ran green every few hours reporting `awaitingReply: 0`
+ * while 14 buyers sat unanswered and Chat Response Rate fell to 33%.
+ * "older" with no cursor starts from the newest conversation, which is the
+ * page that holds every message still inside the reply window.
+ */
+export const CONVERSATION_LIST_PARAMS = {
+  direction: "older",
+  type: "all",
+  page_size: "50",
+} as const;
+
 /** Shopee throttle. Mirrors the 250ms lib/shopee-chat.ts already self-imposes. */
 const CALL_SPACING_MS = 250;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -569,16 +587,33 @@ async function fetchOrderFacts(orderSns: string[]): Promise<OrderFacts[]> {
     const supabase = createAdminClient();
     const { data, error } = await supabase
       .from("orders")
-      .select("shopee_order_id, created_at, delivered_at, delivery_error")
+      .select("id, shopee_order_id, created_at")
       .in("shopee_order_id", orderSns);
-    if (error || !data) return [];
-    return data.map((o) => ({
-      orderSn: String(o.shopee_order_id),
-      games: [],
-      createdAt: o.created_at ? String(o.created_at) : null,
-      deliveredAt: o.delivered_at ? String(o.delivered_at) : null,
-      deliveryFailed: Boolean(o.delivery_error) && !o.delivered_at,
-    }));
+    if (error || !data || data.length === 0) return [];
+    // Delivery lives on order_games since 0014; orders.delivered_at is always
+    // null now, which made every delivered order read "not delivered yet" to
+    // the AI. Two plain queries rather than an FK embed (see C10' above).
+    const { data: lines, error: linesError } = await supabase
+      .from("order_games")
+      .select("order_id, delivered_at, delivery_error")
+      .in(
+        "order_id",
+        data.map((o) => String(o.id)),
+      );
+    if (linesError) return [];
+    const delivery = deliveryByOrderId(
+      (lines ?? []) as Array<{ order_id: string; delivered_at: string | null; delivery_error: string | null }>,
+    );
+    return data.map((o) => {
+      const d = delivery.get(String(o.id));
+      return {
+        orderSn: String(o.shopee_order_id),
+        games: [],
+        createdAt: o.created_at ? String(o.created_at) : null,
+        deliveredAt: d?.deliveredAt ?? null,
+        deliveryFailed: d?.deliveryFailed ?? false,
+      };
+    });
   } catch {
     return [];
   }
@@ -633,9 +668,7 @@ export async function runChatSweep(overrides: Partial<SweepOptions> = {}): Promi
   let listed;
   try {
     listed = await shopeeGet("/api/v2/sellerchat/get_conversation_list", {
-      direction: "latest",
-      type: "all",
-      page_size: "50",
+      ...CONVERSATION_LIST_PARAMS,
     });
   } catch (e) {
     return { ...empty, ok: false, note: `could not list conversations: ${String(e)}` };

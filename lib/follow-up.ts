@@ -41,6 +41,7 @@
  */
 
 import type { createAdminClient } from "@/utils/supabase/admin";
+import { deliveryByOrderId } from "./order-delivery.ts";
 
 type AdminClient = ReturnType<typeof createAdminClient>;
 
@@ -84,6 +85,11 @@ export const MAX_FOLLOW_UP_ATTEMPTS = 3;
 
 /** Orders examined per run. The cron fires daily; volume is a handful a day. */
 const DEFAULT_BATCH_LIMIT = 25;
+/**
+ * How many un-followed-up orders to read before filtering on delivery. Larger
+ * than the batch: undelivered orders in the window are read and then dropped.
+ */
+const CANDIDATE_SCAN_LIMIT = 200;
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -204,17 +210,22 @@ export async function sendPendingFollowUps(options?: {
   // The `is("follow_up_sent_at", null)` predicate is repeated verbatim from
   // 0009's partial index (`where follow_up_sent_at is null`) on purpose —
   // that is what lets the planner use it. Extra filters on top are fine.
+  //
+  // Delivery is read from order_games, NOT orders.delivered_at — 0014 moved
+  // the latch there and orders.delivered_at has been null ever since, which
+  // silently stopped every follow-up (see lib/order-delivery.ts). Orders are
+  // pre-filtered on created_at (delivery is never earlier than creation, so
+  // this can only over-select), then filtered on the derived delivery time.
   const { data, error } = await supabase
     .from("orders")
-    .select("id, shopee_order_id, delivered_at, follow_up_attempts")
+    .select("id, shopee_order_id, follow_up_attempts")
     .is("follow_up_sent_at", null)
     .eq("source", AUTOMATED_ORDER_SOURCE)
-    .not("delivered_at", "is", null)
-    .lte("delivered_at", readyBefore)
-    .gte("delivered_at", notOlderThan)
+    .lte("created_at", readyBefore)
+    .gte("created_at", new Date(new Date(notOlderThan).getTime() - DAY_MS).toISOString())
     .lt("follow_up_attempts", MAX_FOLLOW_UP_ATTEMPTS)
-    .order("delivered_at", { ascending: true })
-    .limit(limit);
+    .order("created_at", { ascending: true })
+    .limit(CANDIDATE_SCAN_LIMIT);
 
   if (error) {
     // 42703 is Postgres "undefined column". The only way to see it here is a
@@ -231,7 +242,35 @@ export async function sendPendingFollowUps(options?: {
     return summary;
   }
 
-  const rows = (data ?? []) as PendingRow[];
+  const orders = (data ?? []) as Array<Omit<PendingRow, "delivered_at">>;
+  let rows: PendingRow[] = [];
+  if (orders.length > 0) {
+    const { data: lines, error: linesError } = await supabase
+      .from("order_games")
+      .select("order_id, delivered_at, delivery_error")
+      .in(
+        "order_id",
+        orders.map((o) => o.id),
+      );
+    if (linesError) {
+      const detail = `Failed to read game lines for pending follow-ups: ${linesError.message}`;
+      console.error(`[follow-up] ${detail}`);
+      summary.details.push(detail);
+      return summary;
+    }
+    const delivery = deliveryByOrderId(
+      (lines ?? []) as Array<{ order_id: string; delivered_at: string | null; delivery_error: string | null }>,
+    );
+    rows = orders
+      .map((o) => ({ ...o, delivered_at: delivery.get(o.id)?.deliveredAt ?? null }))
+      .filter((r) => {
+        if (r.delivered_at === null) return false;
+        const t = new Date(r.delivered_at).getTime();
+        return t <= new Date(readyBefore).getTime() && t >= new Date(notOlderThan).getTime();
+      })
+      .sort((a, b) => new Date(String(a.delivered_at)).getTime() - new Date(String(b.delivered_at)).getTime())
+      .slice(0, limit);
+  }
   summary.scanned = rows.length;
 
   for (const row of rows) {

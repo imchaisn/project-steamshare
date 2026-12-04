@@ -5,6 +5,7 @@ import {
   alreadyAutoAssisted,
   buildReply,
   buyerSpokeLast,
+  CONVERSATION_LIST_PARAMS,
   classifyReply,
   composeReply,
   extractText,
@@ -333,4 +334,13 @@ test("a query parameter can only ever PREVIEW, never send live", () => {
   // dryRun + ai=1 previews AI drafts; ai=1 without dryRun cannot send.
   assert.equal(resolveAiMode({ hasKey: true, envFlag: "false", dryRun: true, aiParam: true }), "preview");
   assert.equal(resolveAiMode({ hasKey: true, envFlag: "false", dryRun: true, aiParam: false }), "off");
+});
+
+test("REGRESSION: the conversation list is read NEWEST-first (direction 'older')", () => {
+  // FACT-V 2026-12-05: with no cursor, direction "latest" returns the OLDEST
+  // page (June -> 20 Oct 2026 on this shop), so every chat after the 50th was
+  // invisible and the sweep reported awaitingReply 0 while 14 buyers waited.
+  // direction "older" with no cursor starts from the newest conversation.
+  assert.equal(CONVERSATION_LIST_PARAMS.direction, "older");
+  assert.equal(CONVERSATION_LIST_PARAMS.type, "all");
 });
