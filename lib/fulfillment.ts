@@ -1151,15 +1151,12 @@ export interface ReceiptNudgeMessageInput {
  * by side. This message asks for the button AND the ⭐⭐⭐⭐⭐ rating, in one
  * message, immediately.
  *
- * **buildFollowUpMessage() in lib/follow-up.ts asks for the SAME two things.**
- * With both live, one buyer gets the identical star request twice, a day
- * apart. So this message going out REQUIRES `SHOPEE_FOLLOW_UP=false` in
- * Vercel production plus a redeploy — see docs/order-fulfillment-sop.md.
- * That is an env change only Chaison can make, and it is not enforceable
- * from here: nothing in this process can read the other deployment's env, so
- * there is no assertion to write. It is a deploy checklist item, and if it is
- * missed the cost is a duplicate "please rate us", which is annoying rather
- * than harmful.
+ * **UPDATED 2026-12-05 (Chaison):** the follow-up in lib/follow-up.ts is back
+ * on, and no longer duplicates this message. It goes out 72h after delivery,
+ * ONLY to buyers with no Shopee review on the order (lib/shopee-reviews.ts),
+ * opens with a check-in, and asks for "a rating" with no star count. So
+ * `SHOPEE_FOLLOW_UP=true` and this nudge may now both be on. Superseded: the
+ * 2026-09-08 rule that this message REQUIRED `SHOPEE_FOLLOW_UP=false`.
  *
  * The earlier design split the two asks — button now, stars a day later —
  * on the reasoning that a rating request seconds after delivery asks a buyer

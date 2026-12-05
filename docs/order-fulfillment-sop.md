@@ -20,9 +20,18 @@ and they split the ask between them. Do not merge them and do not move an ask ac
 | # | When | Function | Asks for | Kill switch |
 |---|---|---|---|---|
 | 1 | **Immediately**, in the same webhook request | `buildReceiptNudgeMessage()` (`lib/fulfillment.ts`) | **"Order Received" + ⭐⭐⭐⭐⭐** | `SHOPEE_RECEIPT_NUDGE` — **defaults ON** |
-| 2 | **~24 h later**, nightly cron | `buildFollowUpMessage()` (`lib/follow-up.ts`) | **"Order Received" + ⭐⭐⭐⭐⭐** — the SAME two asks | `SHOPEE_FOLLOW_UP` — defaults off |
+| 2 | **~72 h later**, nightly cron, **only if the buyer has not reviewed** | `buildFollowUpMessage()` (`lib/follow-up.ts`) | **check-in first**, then "Order Received" + "a rating" (no star count) | `SHOPEE_FOLLOW_UP` — defaults off |
 
-## 🔴 THESE TWO MUST NOT BOTH BE ON — read before deploying
+## ✅ 2026-12-05: BOTH MAY BE ON — Chaison reopened the follow-up
+
+Only 4 of the last 28 orders (14%) left a review with message 1 as the only ask. Chaison approved
+a reworded message 2: sent 72 h after delivery, **skipped for any order that already has a Shopee
+review** (`lib/shopee-reviews.ts` reads `v2.product.get_comment`, which carries `order_sn`), opening
+with "is the game running OK?", and asking for "a rating" without stars. It no longer repeats
+message 1, so the rule below is **superseded**. To turn it on: set `SHOPEE_FOLLOW_UP=true` in Vercel
+production **and redeploy** (env-baking trap), then confirm `"enabled": true` with `?limit=1`.
+
+## ~~🔴 THESE TWO MUST NOT BOTH BE ON~~ — superseded 2026-12-05, kept for history
 
 **Chaison's call, 2026-09-08, made after seeing both templates rendered side by side: the button
 and the stars go out together, immediately, in ONE message.** That is message 1's job now.
@@ -132,27 +141,31 @@ migration only Chaison can apply by hand — it would have left the feature dark
 case here is one redundant sentence in a chat thread. Set `SHOPEE_RECEIPT_NUDGE=false` to disable
 — and **that flip needs a redeploy**, same Vercel env-baking trap as the others.
 
-## Message 2 — the post-delivery follow-up (automated, 2026-09-05)
+## Message 2 — the post-delivery check-in (automated; reworded 2026-12-05)
 
 Sent **automatically** by the nightly cron (`/api/cron/follow-up`, 04:00 UTC = 12:00 MYT) to every
-order delivered at least **24 hours ago** — not in the same breath as the credentials. Asking for 5
-stars before the buyer has logged in once is how you collect a rating for a login they haven't tried
-yet. `{orderSn}` is the Shopee order id.
+order delivered at least **72 hours ago** whose buyer has **not** left a Shopee review on it. Orders
+already reviewed are latched as done (`follow_up_error = "buyer already reviewed; not asked"`).
+If the review lookup fails for an order, it is held for the next run rather than risk a second ask.
+`{orderSn}` is the Shopee order id.
 
 ```
 [GameShare]
 Order ID: {orderSn}
 
-✅ All delivered — enjoy the game!
-
-If it's working, please tap "Order Received" in Shopee and leave us
-a ⭐⭐⭐⭐⭐ 5-star rating. It really helps us out 🙏
-
-Kalau OK, tolong tekan "Pesanan Diterima" dan beri rating ⭐⭐⭐⭐⭐.
+👋 Just checking in — is the game running OK?
 
 ⚠️ Any issue — message us here first, we'll sort it out.
    https://www.gameshare.space/tutorial#step-7
+
+If it's all good, please tap "Order Received" in Shopee and leave us
+a rating. It really helps a small shop like ours 🙏
+
+Kalau semua OK, tolong tekan "Pesanan Diterima" dan beri rating untuk kami 🙏
 ```
+
+The 2026-09-05 version (✅ "All delivered" + ⭐⭐⭐⭐⭐ after 24 h) was retired because message 1 now
+carries the star ask.
 
 **Why it is worded this way — do not "tidy" these out:**
 
@@ -164,7 +177,7 @@ Kalau OK, tolong tekan "Pesanan Diterima" dan beri rating ⭐⭐⭐⭐⭐.
 - **The BM line is not decoration.** A material share of buyers read it first — same reasoning as
   the bilingual warning in `buildDeliveryMessage()`.
 - **The 30-day contact window** (a shop may only message a buyer within 30 days of their order) is
-  no constraint at 24 hours. A follow-up on a month-old order will fail `user_is_forbidden`.
+  no constraint at 72 hours. A follow-up on a month-old order will fail `user_is_forbidden`.
 
 ### How the automated send works
 
