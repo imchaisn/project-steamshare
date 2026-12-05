@@ -35,10 +35,26 @@ test("asks for the receipt confirmation in both languages", () => {
   assert.match(message, /"Pesanan Diterima"/);
 });
 
-test("asks for the rating in both languages", () => {
+test("asks for a rating in both languages, without demanding five stars", () => {
+  // Chaison, 2026-12-05: the receipt already asks for five stars. This later
+  // message is a check-in, so its ask is a plain "a rating", not a star count.
   const message = buildFollowUpMessage({ orderSn: ORDER_SN });
-  assert.match(message, /5-star rating/);
+  assert.match(message, /a rating/);
   assert.match(message, /beri rating/);
+  assert.doesNotMatch(message, /5-star|⭐/);
+});
+
+test("opens with the check-in, before any rating ask", () => {
+  const message = buildFollowUpMessage({ orderSn: ORDER_SN });
+  const checkIn = message.search(/is the game running OK\?/);
+  assert.ok(checkIn > 0, "the check-in question must be there");
+  assert.ok(checkIn < message.indexOf("a rating"), "the check-in must come before the rating ask");
+  assert.ok(message.indexOf("message us here first") < message.indexOf("a rating"),
+    "the route-problems-to-chat line must come before the rating ask");
+});
+
+test("waits three days after delivery, so the buyer has actually played", () => {
+  assert.equal(FOLLOW_UP_DELAY_HOURS, 72);
 });
 
 test("offers nothing in exchange for the rating", () => {

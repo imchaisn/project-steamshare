@@ -3,8 +3,9 @@ import { verifyApiSecret } from "@/lib/auth";
 import { sendPendingFollowUps } from "@/lib/follow-up";
 
 /**
- * Nightly follow-up sweep. Sends the "press Order Received + leave a rating"
- * message to every buyer delivered ~24h ago, at most once each, ever.
+ * Nightly follow-up sweep. Sends the check-in + "leave a rating" message to
+ * every buyer delivered ~72h ago who has NOT already reviewed the order, at
+ * most once each, ever (2026-12-05).
  *
  * Triggered by the Vercel cron declared in vercel.json. Vercel invokes cron
  * paths with a **GET**, which is why there is no POST here.
@@ -109,7 +110,7 @@ export async function GET(request: Request) {
     const summary = await sendPendingFollowUps({ limit });
     console.info(
       `[cron/follow-up] scanned=${summary.scanned} sent=${summary.sent} ` +
-        `failed=${summary.failed} skipped=${summary.skipped}`,
+        `failed=${summary.failed} skipped=${summary.skipped} alreadyReviewed=${summary.alreadyReviewed}`,
     );
     return NextResponse.json({ ok: true, enabled: true, ...summary });
   } catch (err) {

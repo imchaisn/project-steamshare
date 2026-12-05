@@ -3,8 +3,9 @@
  * was already delivered by the automated pipeline. It asks them to press
  * "Order Received" in Shopee and to leave a rating.
  *
- * This is the read end of the delivery pipeline, one day behind it:
- *   [webhook -> fulfillOrder -> deliverOnce]  ... 24h ...  [cron -> HERE]
+ * This is the read end of the delivery pipeline, three days behind it:
+ *   [webhook -> fulfillOrder -> deliverOnce]  ... 72h ...  [cron -> HERE]
+ * Only buyers with no Shopee review on the order are messaged (2026-12-05).
  *
  * ── WHY THIS IS A SEPARATE, DELAYED PASS ─────────────────────────────────
  * Asking for five stars in the same breath as the credentials asks a buyer to
@@ -59,10 +60,11 @@ async function getAdminClient(): Promise<AdminClient> {
 }
 
 /**
- * How long after delivery the follow-up goes out. A buyer needs an evening
- * with the game before "did it work?" is a fair question.
+ * How long after delivery the follow-up goes out. Three days, not one
+ * (Chaison, 2026-12-05): the receipt already asks for stars at delivery, so
+ * this message is a check-in once the buyer has actually played.
  */
-export const FOLLOW_UP_DELAY_HOURS = 24;
+export const FOLLOW_UP_DELAY_HOURS = 72;
 
 /**
  * How old an order may be before it is abandoned unfollowed.
@@ -119,13 +121,15 @@ export interface FollowUpMessageInput {
 /**
  * Render the follow-up message.
  *
- * ── THE TEMPLATE IS CHAISON'S, VERBATIM ─────────────────────────────────
- * Chosen on 2026-09-05 from two drafts (this is the short one) and recorded
- * in docs/order-fulfillment-sop.md with its reasoning. Wording, emoji, line
- * breaks and the Malay line are reproduced exactly. Do not "tidy" them: the
- * BM line exists because a material share of buyers read it first, the button
- * names are quoted because they are literal Shopee UI labels in each
- * language, and the emoji are scan anchors in a chat client.
+ * ── REWORDED 2026-12-05 (Chaison approved a check-in-first follow-up) ───
+ * The 2026-09-05 template asked for ⭐⭐⭐⭐⭐ a day after delivery. Since
+ * eb41a2c the receipt nudge asks for the stars at delivery, so repeating that
+ * read as spam and the follow-up was switched off. This version opens with
+ * "is it working?", routes any problem to chat BEFORE the ask, and asks for
+ * "a rating" without a star count. It only goes to buyers who have not rated
+ * (see lib/shopee-reviews.ts). Kept from the old template: the [GameShare]
+ * header, the Order ID line, the quoted button names (literal Shopee UI
+ * labels in each language), the BM line, and the step-7 help link.
  */
 export function buildFollowUpMessage({ orderSn }: FollowUpMessageInput): string {
   // A message reading "Order ID:" with nothing after it is worse than no
@@ -138,15 +142,15 @@ export function buildFollowUpMessage({ orderSn }: FollowUpMessageInput): string 
     `[GameShare]`,
     `Order ID: ${orderSn.trim()}`,
     ``,
-    `✅ All delivered — enjoy the game!`,
-    ``,
-    `If it's working, please tap "Order Received" in Shopee and leave us`,
-    `a ⭐⭐⭐⭐⭐ 5-star rating. It really helps us out 🙏`,
-    ``,
-    `Kalau OK, tolong tekan "Pesanan Diterima" dan beri rating ⭐⭐⭐⭐⭐.`,
+    `👋 Just checking in — is the game running OK?`,
     ``,
     `⚠️ Any issue — message us here first, we'll sort it out.`,
     `   ${STEP_7_URL}`,
+    ``,
+    `If it's all good, please tap "Order Received" in Shopee and leave us`,
+    `a rating. It really helps a small shop like ours 🙏`,
+    ``,
+    `Kalau semua OK, tolong tekan "Pesanan Diterima" dan beri rating untuk kami 🙏`,
   ].join("\n");
 }
 
@@ -159,6 +163,8 @@ export interface FollowUpRunSummary {
   failed: number;
   /** Claimed, then released without sending (lost claim, claim error, …). */
   skipped: number;
+  /** Not asked because the buyer already left a Shopee review on the order. */
+  alreadyReviewed: number;
   /** One line per order, safe to log and to return from the cron route. */
   details: string[];
 }
@@ -168,6 +174,8 @@ interface PendingRow {
   shopee_order_id: string;
   delivered_at: string | null;
   follow_up_attempts: number | null;
+  /** Shopee item ids on the order, for the already-reviewed check. */
+  itemIds: number[];
 }
 
 /**
@@ -201,7 +209,7 @@ export async function sendPendingFollowUps(options?: {
 }): Promise<FollowUpRunSummary> {
   const now = options?.now ?? new Date();
   const limit = options?.limit ?? DEFAULT_BATCH_LIMIT;
-  const summary: FollowUpRunSummary = { scanned: 0, sent: 0, failed: 0, skipped: 0, details: [] };
+  const summary: FollowUpRunSummary = { scanned: 0, sent: 0, failed: 0, skipped: 0, alreadyReviewed: 0, details: [] };
 
   const supabase = await getAdminClient();
   const { AUTOMATED_ORDER_SOURCE } = await import("./fulfillment");
@@ -242,12 +250,12 @@ export async function sendPendingFollowUps(options?: {
     return summary;
   }
 
-  const orders = (data ?? []) as Array<Omit<PendingRow, "delivered_at">>;
+  const orders = (data ?? []) as Array<Omit<PendingRow, "delivered_at" | "itemIds">>;
   let rows: PendingRow[] = [];
   if (orders.length > 0) {
     const { data: lines, error: linesError } = await supabase
       .from("order_games")
-      .select("order_id, delivered_at, delivery_error")
+      .select("order_id, delivered_at, delivery_error, shopee_item_id")
       .in(
         "order_id",
         orders.map((o) => o.id),
@@ -258,11 +266,25 @@ export async function sendPendingFollowUps(options?: {
       summary.details.push(detail);
       return summary;
     }
-    const delivery = deliveryByOrderId(
-      (lines ?? []) as Array<{ order_id: string; delivered_at: string | null; delivery_error: string | null }>,
-    );
+    const typedLines = (lines ?? []) as Array<{
+      order_id: string;
+      delivered_at: string | null;
+      delivery_error: string | null;
+      shopee_item_id: number | string | null;
+    }>;
+    const delivery = deliveryByOrderId(typedLines);
+    const itemsByOrder = new Map<string, number[]>();
+    for (const l of typedLines) {
+      const id = Number(l.shopee_item_id);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      itemsByOrder.set(l.order_id, [...(itemsByOrder.get(l.order_id) ?? []), id]);
+    }
     rows = orders
-      .map((o) => ({ ...o, delivered_at: delivery.get(o.id)?.deliveredAt ?? null }))
+      .map((o) => ({
+        ...o,
+        delivered_at: delivery.get(o.id)?.deliveredAt ?? null,
+        itemIds: itemsByOrder.get(o.id) ?? [],
+      }))
       .filter((r) => {
         if (r.delivered_at === null) return false;
         const t = new Date(r.delivered_at).getTime();
@@ -272,6 +294,21 @@ export async function sendPendingFollowUps(options?: {
       .slice(0, limit);
   }
   summary.scanned = rows.length;
+
+  // Never ask a buyer who has already rated (Chaison, 2026-12-05). Reviewed
+  // orders are latched as done so they drop out of tomorrow's query; orders
+  // whose review lookup failed are left untouched for a later run.
+  if (rows.length > 0) {
+    const { fetchReviewedOrderSns, ordersToAsk } = await import("./shopee-reviews.ts");
+    const { reviewed, failedItems } = await fetchReviewedOrderSns(rows.flatMap((r) => r.itemIds));
+    const split = ordersToAsk(rows, reviewed, failedItems);
+    for (const r of split.alreadyReviewed) await markAlreadyReviewed(supabase, r, now, summary);
+    for (const r of split.unchecked) {
+      summary.skipped += 1;
+      summary.details.push(`${r.shopee_order_id}: could not check for an existing review; held for a later run.`);
+    }
+    rows = split.ask;
+  }
 
   for (const row of rows) {
     try {
@@ -383,6 +420,30 @@ async function followUpOnce(
   const detail = `${orderSn}: proven not sent — released for a later run. ${result.detail}`;
   console.error(`[follow-up] ${detail}`);
   await releaseLatch(supabase, row.id, detail, summary, "failed");
+}
+
+/**
+ * The buyer already reviewed: latch the row as done without sending, so it is
+ * never picked up again. Conditional on the latch still being open, like the
+ * claim in followUpOnce, so a concurrent run cannot double-handle it.
+ */
+async function markAlreadyReviewed(
+  supabase: AdminClient,
+  row: PendingRow,
+  now: Date,
+  summary: FollowUpRunSummary,
+): Promise<void> {
+  const note = "buyer already reviewed; not asked";
+  const { error } = await supabase
+    .from("orders")
+    .update({ follow_up_sent_at: now.toISOString(), follow_up_error: note })
+    .eq("id", row.id)
+    .is("follow_up_sent_at", null);
+  if (error) {
+    console.error(`[follow-up] ${row.shopee_order_id}: could not mark as already reviewed (${error.message})`);
+  }
+  summary.alreadyReviewed += 1;
+  summary.details.push(`${row.shopee_order_id}: ${note}`);
 }
 
 /** Put the row back on tomorrow's list, recording why it is there. */
