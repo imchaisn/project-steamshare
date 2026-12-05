@@ -1,0 +1,52 @@
+name: Shopee bump
+
+# Bumps up to 5 listings to the top of their Shopee category whenever a slot
+# is free (each bump has a 4-hour cooldown). The 2 best sellers always hold a
+# slot; the rest rotate through the catalogue. Logic: lib/shopee-boost.ts.
+#
+# KILL SWITCH: Actions tab -> Shopee bump -> ... -> Disable workflow.
+# Scheduled runs are best-effort; on this repo GitHub fires `*/15` crons about
+# every 4 hours, which lines up with the 4-hour cooldown anyway.
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    inputs:
+      dryRun:
+        description: "Report which listings would be bumped, without bumping"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shopee-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call the bump endpoint
+        env:
+          API_SECRET: ${{ secrets.GAMESHARE_API_SECRET }}
+          DRY_RUN: ${{ inputs.dryRun && '1' || '0' }}
+        run: |
+          set -uo pipefail
+          if [ -z "${API_SECRET}" ]; then
+            echo "::error::GAMESHARE_API_SECRET is not set in this repository's Actions secrets."
+            exit 1
+          fi
+          URL="https://www.gameshare.space/api/cron/boost"
+          if [ "${DRY_RUN}" = "1" ]; then URL="${URL}?dryRun=1"; fi
+          HTTP=$(curl -sS -o response.json -w "%{http_code}" --max-time 90 \
+                   -H "x-api-secret: ${API_SECRET}" "${URL}")
+          echo "HTTP ${HTTP}"
+          jq . response.json 2>/dev/null || cat response.json
+          if [ "${HTTP}" != "200" ]; then exit 1; fi
+          if [ "$(jq -r '.ok' response.json 2>/dev/null)" = "false" ]; then
+            echo "::warning::Bump did not complete: $(jq -r '.note // .error' response.json)"
+          fi
