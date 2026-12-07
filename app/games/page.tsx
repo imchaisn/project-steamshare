@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
-import { Logo } from "@/components/Logo";
+import { ArrowUpRightIcon } from "@/components/Icons";
+import { SiteFooter } from "@/components/SiteFooter";
+import { SiteHeader } from "@/components/SiteHeader";
 import { catalogueEntry, helpLink, shopeeUrl } from "@/lib/catalogue";
 import { createAdminClient } from "@/utils/supabase/admin";
 
@@ -41,22 +43,28 @@ export default async function GamesPage() {
   const buyable = games.filter((g) => g.entry?.shopeeItemId).length;
 
   return (
-    <main className="bg-dopamine min-h-screen text-ink p-6">
-      <div className="mx-auto w-full max-w-5xl space-y-8 py-8">
-        <header className="space-y-2">
-          <Link href="/" className="flex items-center gap-2 hover:opacity-80">
-            <Logo size={24} />
-            <span className="font-semibold tracking-tight">GameShare</span>
-          </Link>
-          <h1 className="text-2xl font-semibold">Game Library</h1>
-          <p className="max-w-2xl text-sm text-ink-dim">
+    // Header and footer sit OUTSIDE <main> so they keep their banner and
+    // contentinfo landmarks. min-h-screen is the fallback for WebViews older
+    // than Chrome 108, which drop dvh.
+    <div className="bg-dopamine flex min-h-screen flex-col text-ink supports-[height:100dvh]:min-h-dvh">
+      <SiteHeader />
+
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-12 sm:px-6 sm:pt-20 lg:pt-24">
+        <header className="rise grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] lg:items-end lg:gap-16">
+          <h1 className="font-display text-balance text-[2.75rem] font-semibold leading-[1] sm:text-6xl lg:text-[5.25rem]">
+            Game Library
+          </h1>
+          {/* The count stays inside the sentence, as it was before the
+              redesign: a standalone badge drew the eye to how many titles
+              cannot be bought, and reused the tutorial's "once" pill style. */}
+          <p className="text-pretty leading-relaxed text-ink-dim sm:text-lg lg:pb-2">
             Shared Steam account access, delivered within 24 hours of your Shopee
             order. {buyable} of {games.length} titles are on the shop right now.
           </p>
         </header>
 
-        <ul className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {games.map((game) => {
+        <ul className="mt-12 grid grid-cols-1 gap-5 sm:mt-16 sm:grid-cols-2 lg:grid-cols-3 lg:gap-6">
+          {games.map((game, index) => {
             const { entry } = game;
             const itemId = entry?.shopeeItemId;
             /*
@@ -65,62 +73,73 @@ export default async function GamesPage() {
              */
             const help = helpLink(game.steam_app_id);
             return (
-              <li
-                key={game.id}
-                className="flex flex-col overflow-hidden rounded-lg border border-line bg-surface-1"
-              >
-                {entry ? (
-                  <Image
-                    src={`/games/${entry.slug}.png`}
-                    alt={`${game.title} — key art`}
-                    width={1200}
-                    height={675}
-                    className="w-full"
-                    sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
-                  />
-                ) : (
-                  <div className="flex aspect-video items-center justify-center border-b border-line-dim px-4 text-center text-xs text-ink-dim">
-                    Art coming soon
-                  </div>
-                )}
-
-                <div className="flex flex-1 flex-col gap-3 p-4">
-                  <div className="space-y-1">
-                    <h2 className="font-semibold leading-tight">{game.title}</h2>
-                    <p className="text-xs text-ink-dim">{entry?.genre ?? "Steam PC game"}</p>
-                  </div>
-
-                  <div className="mt-auto">
-                    {itemId ? (
-                      <a
-                        href={shopeeUrl(itemId)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn-dopamine block rounded px-3 py-2 text-center text-sm font-semibold"
-                      >
-                        Buy on Shopee
-                      </a>
+              <li key={game.id} className="frame frame--tight lift flex">
+                <div className="panel flex w-full flex-col overflow-hidden">
+                  <div className="relative overflow-hidden rounded-t-[inherit]">
+                    {entry ? (
+                      <Image
+                        src={`/games/${entry.slug}.png`}
+                        alt={`${game.title} — key art`}
+                        width={1200}
+                        height={675}
+                        className="lift-img aspect-video w-full object-cover"
+                        sizes="(min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
+                        // The first row is above the fold on every width; Next
+                        // flagged it as the LCP image while it was lazy-loaded.
+                        loading={index < 3 ? "eager" : undefined}
+                      />
                     ) : (
-                      <span className="block rounded border border-line-dim px-3 py-2 text-center text-sm text-ink-dim">
-                        Not on Shopee right now
-                      </span>
+                      <div className="flex aspect-video items-center justify-center bg-surface-0/60 px-4 text-center text-xs text-ink-dim">
+                        Art coming soon
+                      </div>
                     )}
+                  </div>
 
-                    {/*
-                     * rel="nofollow" so this outbound link passes no ranking
-                     * signal; it is a support link, not an endorsement, and it
-                     * is not something we want crawlers treating as a citation.
-                     */}
-                    {help ? (
-                      <a
-                        href={help.url}
-                        target="_blank"
-                        rel="nofollow noopener noreferrer"
-                        className="mt-2 block text-center text-xs text-accent-light hover:underline"
-                      >
-                        {help.label}
-                      </a>
-                    ) : null}
+                  <div className="flex flex-1 flex-col gap-5 p-5">
+                    <div className="space-y-1.5">
+                      <h2 className="font-display text-lg font-semibold leading-tight">
+                        {game.title}
+                      </h2>
+                      <p className="text-xs font-medium uppercase tracking-[0.08em] text-ink-dim">
+                        {entry?.genre ?? "Steam PC game"}
+                      </p>
+                    </div>
+
+                    <div className="mt-auto">
+                      {itemId ? (
+                        <a
+                          href={shopeeUrl(itemId)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-primary w-full justify-between text-sm"
+                        >
+                          <span>Buy on Shopee</span>
+                          <span className="btn-icon">
+                            <ArrowUpRightIcon size={18} />
+                          </span>
+                        </a>
+                      ) : (
+                        <span className="btn w-full cursor-default text-sm font-medium text-ink-dim shadow-[inset_0_0_0_1px_rgb(199_184_236/0.14)]">
+                          Not on Shopee right now
+                        </span>
+                      )}
+
+                      {/*
+                       * rel="nofollow" so this outbound link passes no ranking
+                       * signal; it is a support link, not an endorsement, and it
+                       * is not something we want crawlers treating as a citation.
+                       */}
+                      {help ? (
+                        <a
+                          href={help.url}
+                          target="_blank"
+                          rel="nofollow noopener noreferrer"
+                          className="link-quiet mt-1 w-full justify-center text-xs"
+                        >
+                          {help.label}
+                        </a>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
               </li>
@@ -128,19 +147,19 @@ export default async function GamesPage() {
           })}
         </ul>
 
-        <footer className="border-t border-line pt-6 text-sm text-ink-dim">
-          <p>
-            Already ordered?{" "}
-            <Link href="/" className="text-accent-light hover:underline">
-              Get your login code
-            </Link>
-            {" · "}
-            <Link href="/terms" className="text-accent-light hover:underline">
-              Terms &amp; refund policy
-            </Link>
-          </p>
-        </footer>
-      </div>
-    </main>
+        <p className="mt-16 text-sm text-ink-dim">
+          Already ordered?{" "}
+          <Link href="/" className="link font-medium">
+            Get your login code
+          </Link>
+          {" · "}
+          <Link href="/terms" className="link">
+            Terms &amp; refund policy
+          </Link>
+        </p>
+      </main>
+
+      <SiteFooter />
+    </div>
   );
 }
