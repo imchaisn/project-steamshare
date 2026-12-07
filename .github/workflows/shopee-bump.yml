@@ -5,8 +5,13 @@ name: Shopee bump
 # slot; the rest rotate through the catalogue. Logic: lib/shopee-boost.ts.
 #
 # KILL SWITCH: Actions tab -> Shopee bump -> ... -> Disable workflow.
-# Scheduled runs are best-effort; on this repo GitHub fires `*/15` crons about
-# every 4 hours, which lines up with the 4-hour cooldown anyway.
+#
+# SCHEDULE: the cron line below asks for hourly runs (minute 7). GitHub treats
+# cron as best-effort, not a timetable: on this repo scheduled runs have been
+# observed anywhere from about 5 to 26 hours apart. So a free slot can sit
+# unused for most of a day. Do not promise a bump cadence from the cron line;
+# check the Actions run history for when it really fired, and use
+# workflow_dispatch to bump on demand.
 
 on:
   schedule:
