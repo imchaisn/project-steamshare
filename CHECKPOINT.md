@@ -19,11 +19,11 @@ itself or the code — see "Doc drift fixed" below)
 **Nothing in this section is live.** `master` is at `206d5bc` (PR #5, 2026-12-05) and that is what
 production runs. This branch sits on top of it and has not been pushed to `master`, merged, or
 deployed; no migration was applied, no env var changed, no live Shopee/Steam/Supabase write and
-no buyer message was sent. Seven commits (`git log 206d5bc..HEAD`: `eec5b59`, `5488bd3`,
-`fe84853`, `3fe165d`, `f9c05dd`, `89bde64` = round 3, `2bda751` = docs) **plus an uncommitted
-round-4 working tree** (9 modified files and the new `lib/routes/` folder, item 7 below). The
-deploy plan, risks and rollback for every change are in
-`docs/overnight-2026-12-08-deploy-checklist.md`.
+no buyer message was sent. Nine commits (`git log 206d5bc..HEAD`: `eec5b59`, `5488bd3`,
+`fe84853`, `3fe165d`, `f9c05dd`, `89bde64` = round 3, `2bda751` = docs, `c6e3673` = round 4,
+`6af203f` = docs) **plus an uncommitted round-5 working tree** (14 modified files and the new
+`app/admin/admin.module.css`, item 8 below). The deploy plan, risks and rollback for every change
+are in `docs/overnight-2026-12-08-deploy-checklist.md`.
 
 ### What changed on this branch
 
@@ -67,9 +67,9 @@ deploy plan, risks and rollback for every change are in
      unset): change it to revoke every marker without rotating `AUTH_SECRET`.
    - The signed session timestamp is enforced server-side (30 days, 5 min future skew). The deploy
      does not log anyone out.
-   - New `POST /api/auth/logout` clears the session and the marker. **No page calls it yet** —
-     `/admin` has no Log out button (round 4 corrected the comments that said otherwise), so it is
-     not a usable shared-PC protection until one ships.
+   - New `POST /api/auth/logout` clears the session and the marker. In the committed tree no page
+     calls it; the **round-5 working tree adds a Log out button** to the `/admin` header (item 8).
+     Until that is committed and deployed, logout is a devtools `fetch` only.
 4. **Shopee token refresh** (`5488bd3` → `fe84853` → `89bde64` → round 4,
    `lib/shopee-token-refresh.ts`). The single-use refresh token is protected by a claim lease on
    `shopee_auth.updated_at`: **lease 45 s** (`CLAIM_LEASE_MS`), **refresh timeout 25 s**
@@ -86,13 +86,12 @@ deploy plan, risks and rollback for every change are in
    pull-request test workflow (`.github/workflows/test.yml`, Node 24); published identifiers moved
    to `local/`; doc drift fixed (below); the deploy checklist. `app/page.tsx` (`89bde64`): "Try
    again" after a `refreshDeferred` re-requests a forced refresh instead of the cached code.
-7. **Round 4 — UNCOMMITTED working tree** (must be committed and re-reviewed before merge):
+7. **Round 4 — committed as `c6e3673`** (docs `6af203f`):
    - **Route integration tests**, new folder `lib/routes/`: `webhook-shopee.test.ts`,
      `lookup.test.ts`, `auth.test.ts` (login, logout, `proxy.ts`), `crons.test.ts` (follow-up,
      chat-sweep, boost) — 113 tests that call the real route handlers with fetch stubbed and the
      in-memory `lib/testing/fake-supabase.ts`, via a `node:module` resolve hook (needs Node ≥ 22.15).
-     Added to the `npm test` glob. `npm test` **527/527 pass**, `npm run typecheck` clean
-     (`FACT-V` 2026-12-08 01:47 +07:00).
+     Added to the `npm test` glob. `npm test` 527/527 at that point (`FACT-V` 01:47 +07:00).
    - **Webhook** no longer throws (500) on an unsigned body of JSON `null` or a non-string
      `data.ordersn`; the body is used only if it is a plain object and ordersn only if a string.
    - **Lookup code phase** leaves `password` out when the caller pins a username different from the
@@ -100,6 +99,59 @@ deploy plan, risks and rollback for every change are in
    - **Chat sweep send**: a non-2xx answer is never counted as sent; a 5xx is reported as "delivery
      unknown, not retried".
    - Token-refresh lease fixes (item 4) and the logout comment corrections (item 3).
+8. **Round 5 — UNCOMMITTED working tree** (must be committed and re-reviewed before merge).
+   `npm run typecheck` clean, `npm test` **535/535 pass**, `npx eslint app/admin` clean
+   (`FACT-V` 2026-12-08 02:18 +07:00, whole working tree).
+   - **Admin panel restyle + Log out** (`app/admin/page.tsx`, `app/admin/login/page.tsx`, new
+     `app/admin/admin.module.css`, scoped to `/admin`). Buyer-site look: floating-pill header with
+     an "Owner console" tag and **Log out**, framed panels with counts, labelled form grids, a
+     sticky section-link bar, a summary line and a "Supplier code fetching on/off" chip; wide
+     tables scroll sideways with the first column pinned; inputs stay 16px (no iOS zoom). Every
+     fetch, request body, field, inline edit, status control and reveal/hide flow is unchanged.
+     The old `text-warn` class did not exist in the theme, so warnings were never coloured; they
+     are amber now. **Log out** clears revealed passwords from memory, POSTs same-origin to
+     `/api/auth/logout`, and on success does `window.location.replace("/admin/login")`; on a
+     failure it stays on `/admin` and says the session is still live. The login page locks its
+     button while a login is in flight (each failure counts against the login cap) and links to
+     the buyer page; the request and the `next ?? "/admin"` redirect are unchanged. This copy of
+     `/admin` is one page of sections (no tabs, no orders tab, no rate-limit tools); the restyle
+     covers only what exists here. Not checked in a browser against real data (forbidden tonight).
+   - **Zero-line repair limited** (`lib/fulfillment.ts`). An automated order with an `orders` row
+     but no `order_games` lines is repaired only if `shipped_at` is null and the row is under 6 h
+     old (`ZERO_LINE_REPAIR_WINDOW_MS`, covers Shopee's last retry at ~3.6 h). Older or shipped
+     ones keep master's behaviour (`already_exists`, no games, ACTION REQUIRED log), so an order
+     ops served by hand is never sent a second set of credentials days later. If the mirror
+     account is still active it is always line 1, even if its game left the mapping; if nothing
+     can be allocated the repair falls back to master (ACK + ship + ACTION REQUIRED) instead of
+     NACKing until Shopee auto-cancels. Only a failed write still throws.
+   - **Lost orders-upsert race NACKs** (`racedOrderResult()`): a concurrent push that finds the
+     row but no lines yet throws, so it neither ships an empty order nor raises the zero-lines
+     alarm; the winner ships.
+   - **Hand-fix instructions** (`app/api/webhooks/shopee/route.ts` log texts): after delivering a
+     placeholder or missing game by hand, set `account_game_id` **and** `delivered_at=now()` and
+     clear `delivery_error` in the same edit — a filled line with `delivered_at` null is
+     auto-delivered again on the next push.
+   - **Supplier refresh claim** (`lib/refresh-claim.ts`): the claim row's primary key is derived
+     from (bucket, 15 s slot), so two claims in one slot collide on the PK (23505) and only one is
+     honoured, even when commits land out of order. **Remaining race:** two claims straddling a
+     slot boundary that commit out of order can both be honoured; closing it needs a migration
+     (advisory-lock RPC or a unique (bucket, slot) index).
+   - **Per-IP lookup bucket scores in-flight rows heavy** (`pendingWeightFor()` in
+     `lib/rate-limit-constants.ts`, used by `lib/rate-limit.ts`), so a parallel burst of unknown
+     order ids gets no more than the sequential failure budget. The per-order bucket keeps pending
+     rows light.
+   - **Buyer lookup page** (`app/page.tsx`): a deferred refresh keeps the code already on screen
+     and shows the wait under it, with the refresh / "Try again" buttons counting down and
+     disabled until the server's wait ends (capped at 120 s); any failed newest-code request
+     (5xx, timeout, network, limiter 429) retries as a newest-code request; copy buttons fall back
+     to `execCommand("copy")` when the Clipboard API is missing or refuses (in-app webviews), and
+     show a selectable copy of the code if both fail.
+   - **Tests:** 8 new (fulfilment repair window, mirror line, fallback, race NACK; refresh claim
+     out-of-order commit; parallel per-IP burst). `fake-supabase.ts` now treats `id` as a primary
+     key.
+   - **Stale comments, follow-up:** `lib/auth.ts` (~line 103) and `app/api/auth/logout/route.ts`
+     still say nothing in the UI calls logout. True for the committed tree, wrong once round 5
+     ships; fix them in the round-5 commit.
 
 ### OWNER ACTIONS (Chaison — none of these can be done by an agent)
 
@@ -131,7 +183,8 @@ deploy plan, risks and rollback for every change are in
 9. **Confirm which Shopee status a completed return-refund ends in.** Access is revoked only on
    `CANCELLED`; `TO_RETURN` blocks *new* delivery but does not revoke an already-delivered order.
    If a return-refund finishes in a status other than `CANCELLED`, that buyer keeps access.
-10. **Commit the round-4 working tree** (item 7 above) and re-review it before any merge.
+10. **Commit the round-5 working tree** (item 8 above) and re-review it before any merge. Round 4
+    is committed (`c6e3673`).
 11. **Check the Vercel function max duration for the webhook.** `app/api/webhooks/shopee/route.ts`
     sets no `maxDuration`; a webhook that hits an expired token can now wait 30 s and then refresh
     for up to 25 s. If the project default is the old 10 s Hobby limit, set `maxDuration` (or the
@@ -139,8 +192,19 @@ deploy plan, risks and rollback for every change are in
 12. **After the deploy, open `/admin` once on each device you use**, so `proxy.ts` issues the
     known-device cookie there; on your main device also log in fresh once. Keep the
     `API_SECRET` escape hatch somewhere you can reach.
-13. **Decide on a Log out button** in `app/admin/page.tsx` (the route exists, nothing calls it).
-14. Then review and merge this branch, and run `/ss-verify-live` after the deploy.
+13. ~~Decide on a Log out button~~ — **resolved in round 5** (item 8): `/admin` has a working
+    Log out button in the uncommitted working tree. Check it once after the deploy (checklist 1.7).
+14. **Before the deploy, run a read-only query for automated orders with no `order_games` rows**,
+    so any existing zero-line orders are known (the round-5 repair leaves them alone; they need a
+    hand decision).
+15. **After the deploy, catch up on old cancels and partials** (the revoke and the placeholder
+    lines cover only orders handled after the deploy): a read-only `get_order_detail` pass (for
+    example an extension of `scripts/reconcile-shopee-orders.mjs`) listing automated orders with
+    `verified=true` that Shopee now shows as `CANCELLED`, then set `verified=false` on each by
+    hand; and add placeholder lines to known partial orders.
+16. **Optional migration** to close the refresh-claim slot-boundary race (item 8): an advisory-lock
+    RPC or a unique (bucket, slot) index.
+17. Then review and merge this branch, and run `/ss-verify-live` after the deploy.
 
 ### Doc drift fixed in this pass
 
