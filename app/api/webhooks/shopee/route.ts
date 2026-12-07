@@ -6,6 +6,8 @@ import {
   getOrderDetail,
   type ShopeeOrderDetail,
 } from "@/lib/shopee-api";
+import { shouldRevokeAccess } from "@/lib/shopee-order-status";
+import { buildPushLogRow } from "@/lib/shopee-push-log";
 import {
   AUTOMATED_ORDER_SOURCE,
   buildDeliveryMessage,
@@ -114,6 +116,11 @@ async function hmacSha256Hex(key: string, message: string): Promise<string> {
  *     no_mapping cannot, and NOT shipping would risk Shopee auto-cancelling
  *     an order whose buyer already holds working credentials for the games
  *     that DID land. Logged as ACTION REQUIRED with the exact gap.
+ *   - Disputed (IN_CANCEL / TO_RETURN)        -> ACK, deliver NOTHING. Paid,
+ *     but the buyer has asked for a cancellation or a return; credentials
+ *     handed over now survive the refund. Logged as ACTION REQUIRED.
+ *   - CANCELLED additionally sets verified=false on an existing automated
+ *     row (revokeCancelledOrder), so a refunded buyer loses lookup access.
  *   - Order not paid (UNPAID / PENDING / CANCELLED) -> ACK. Normal, not an
  *     error. Shopee sends a fresh push when the status changes; an unpaid
  *     order is not something to retry into.
@@ -407,8 +414,9 @@ async function deliverGameOnce(
       .join(" and ");
     const detail =
       `Cannot build the delivery message for ordersn=${orderSn} game ${orderGameId}: ${missing} ` +
-      `could not be resolved from the allocated account_games row. Fix the account/game data, ` +
-      `then resend.`;
+      `could not be resolved. Either this is a PLACEHOLDER line (an item the buyer paid for ` +
+      `that was unmapped or had no active account — set its account_game_id and the next ` +
+      `push delivers it) or the allocated account/game data is broken. Fix it, then resend.`;
     console.error(`[shopee-webhook] ACTION REQUIRED — ${detail}`);
     await recordDeliveryError(supabase, orderGameId, detail, latchTable);
     return false;
@@ -773,6 +781,47 @@ async function recordShipError(
   }
 }
 
+/**
+ * A CANCELLED order (the buyer has been refunded) must stop working at
+ * /api/lookup. verifyShopeeOrder() gates on orders.verified, and before this
+ * nothing ever set it back to false, so a refunded buyer could keep minting
+ * Guard codes forever.
+ *
+ * Automated rows only: a hand-made order belongs to the admin, who may have
+ * reasons this pipeline cannot see. Never throws, and never changes the ACK —
+ * a failed revoke is logged as ACTION REQUIRED for a human to finish.
+ */
+async function revokeCancelledOrder(supabase: AdminClient, orderSn: string): Promise<void> {
+  try {
+    const { data, error } = await supabase
+      .from("orders")
+      .update({ verified: false })
+      .eq("shopee_order_id", orderSn)
+      .eq("source", AUTOMATED_ORDER_SOURCE)
+      .eq("verified", true)
+      .select("id");
+    if (error) {
+      console.error(
+        `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is CANCELLED but its orders row ` +
+          `could not be un-verified: ${error.message}. Set verified=false by hand so the ` +
+          `refunded buyer loses access.`,
+      );
+      return;
+    }
+    if (data && data.length > 0) {
+      console.warn(
+        `[shopee-webhook] ordersn=${orderSn} is CANCELLED — orders row un-verified; ` +
+          `/api/lookup no longer serves it.`,
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[shopee-webhook] ACTION REQUIRED — revoking cancelled ordersn=${orderSn} threw: ` +
+        `${err instanceof Error ? err.message : String(err)}. Set verified=false by hand.`,
+    );
+  }
+}
+
 /* ------------------------------------------------------------------------ */
 /* The pipeline                                                              */
 /* ------------------------------------------------------------------------ */
@@ -838,6 +887,21 @@ async function runFulfillment(
           `value against the Shopee docs and add it to the enum in lib/shopee-api.ts.`,
       );
       return { ack: false, note: "unknown_payment_state" };
+    }
+    if (state === "disputed") {
+      // IN_CANCEL / TO_RETURN: paid, but the buyer has asked for the money
+      // back. NEVER allocate an account or send a password here — a refund
+      // does not take working credentials back. ACK: a retry cannot change
+      // the buyer's request, and Shopee pushes again when the status moves.
+      console.error(
+        `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is ${detail.orderStatus} ` +
+          `(cancellation or return requested). Nothing allocated, nothing sent, not shipped. ` +
+          `Decide in Seller Centre; if the request is rejected the next push delivers as normal.`,
+      );
+      return { ack: true, note: "disputed" };
+    }
+    if (shouldRevokeAccess(state)) {
+      await revokeCancelledOrder(supabase, orderSn);
     }
     // UNPAID / PENDING / CANCELLED. Entirely normal — log it and ACK. Shopee
     // pushes again when the status changes; an unpaid order is not an error
@@ -918,9 +982,10 @@ async function runFulfillment(
     }
     console.error(
       `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is PARTIALLY fulfilled: ` +
-        `${fulfilled.games.length} of ${fulfilled.games.length + fulfilled.unmatchedItems.length + fulfilled.unallocatedGameIds.length} ` +
+        `${fulfilled.games.filter((g) => g.accountGameId !== null).length} of ${fulfilled.games.length} ` +
         `line(s) served. ${gaps.join(" | ")}. The buyer HAS paid for the rest — ` +
-        `fix the gap, then add the missing game line(s) and message them. ` +
+        `fix the gap, then set account_game_id on the placeholder order_games line(s) ` +
+        `(the next Shopee push for this order delivers them) or message them by hand. ` +
         `Delivering and shipping what we can; returning 200.`,
     );
   }
@@ -1076,20 +1141,12 @@ export async function POST(request: Request) {
   }
 
   const supabase = createAdminClient();
-  const { error: logError } = await supabase.from("shopee_push_log").insert({
-    push_code: payload.code ?? null,
-    shop_id: payload.shop_id ?? null,
-    ordersn: payload.data?.ordersn ?? null,
-    order_status: payload.data?.status ?? null,
-    signature_valid: signatureValid,
-    raw_payload: (() => {
-      try {
-        return JSON.parse(rawBody);
-      } catch {
-        return { unparsed: rawBody };
-      }
-    })(),
-  });
+  // Signed pushes are stored whole; unsigned or oversized requests store only
+  // their size and a short prefix, so this public endpoint cannot be used to
+  // fill the database. See lib/shopee-push-log.ts.
+  const { error: logError } = await supabase
+    .from("shopee_push_log")
+    .insert(buildPushLogRow(rawBody, signatureValid));
 
   if (logError) {
     // Not fatal to this request, but it IS a hole in the reconciliation

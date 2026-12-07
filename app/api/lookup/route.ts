@@ -10,8 +10,10 @@ import {
   getClientIp,
   isRateLimitExempt,
   recordLookupAttempt,
+  reserveLookupAttempt,
   type LookupOutcome,
 } from "@/lib/rate-limit";
+import { parseLookupBody, shouldHonourRefresh, type LookupPhase } from "@/lib/lookup-input";
 
 /**
  * A lookup that goes to one of our other websites takes ~5.5 s there (measured
@@ -52,7 +54,7 @@ const NOT_FOUND = "Order not found or not verified";
  * "code" (or the field omitted entirely) keeps the original all-in-one
  * behaviour, so any existing caller that never sends `phase` is unaffected.
  */
-type Phase = "credentials" | "code";
+type Phase = LookupPhase;
 
 /** The steam_accounts columns this route needs, per game. */
 interface ResolvedGameAccount {
@@ -151,29 +153,35 @@ export async function POST(request: Request) {
   // Parse the body BEFORE the limiter, so the order id can be used as the
   // primary rate-limit key. A malformed body simply yields no order key and
   // is limited on IP alone.
-  let body: {
-    orderId?: string;
-    refresh?: boolean;
-    phase?: Phase;
-    username?: string;
-    gameId?: string;
-  } = {};
+  //
+  // Every field must be a string when present (lib/lookup-input.ts): an
+  // array or number orderId used to skip the per-order bucket while still
+  // resolving the order. An invalid body is limited on IP, then answered 400
+  // and recorded as a failure.
+  let rawBody: unknown = {};
   try {
-    body = (await request.json()) as typeof body;
+    rawBody = await request.json();
   } catch {
-    body = {};
+    rawBody = {};
   }
-  const orderId = body.orderId;
-  const phase: Phase = body.phase === "credentials" ? "credentials" : "code";
+  const parsed = parseLookupBody(rawBody);
+  const body = parsed.ok ? parsed.value : null;
+  const orderId = body?.orderId;
+  const phase: Phase = body?.phase ?? "code";
+
+  // Reserve this attempt's row BEFORE the check, so parallel requests count
+  // each other (lib/rate-limit.ts reserveLookupAttempt). null => fall back
+  // to the old check-then-record path.
+  const reservedId = exempt ? null : await reserveLookupAttempt({ ip, orderId });
 
   /** Record this attempt's outcome, then return the response. */
   const finish = async (outcome: LookupOutcome, response: NextResponse) => {
-    if (!exempt) await recordLookupAttempt({ ip, orderId, outcome });
+    if (!exempt) await recordLookupAttempt({ ip, orderId, outcome, reservedId });
     return response;
   };
 
   if (!exempt) {
-    const rateLimit = await checkRateLimit({ ip, orderId });
+    const rateLimit = await checkRateLimit({ ip, orderId }, { selfReserved: reservedId !== null });
     if (!rateLimit.allowed) {
       const message =
         rateLimit.limitedBy === "order"
@@ -192,6 +200,13 @@ export async function POST(request: Request) {
         ),
       );
     }
+  }
+
+  if (!body) {
+    return finish(
+      "failure",
+      NextResponse.json({ error: parsed.ok ? "invalid request" : parsed.error }, { status: 400 }),
+    );
   }
 
   if (!orderId) {
@@ -310,7 +325,7 @@ export async function POST(request: Request) {
   // page sends that game's `order_games.id` back as `gameId`. Falling back to
   // the first game keeps every pre-multi-game caller working: a request with
   // no gameId behaves exactly as it did when an order could only hold one.
-  const requestedGameId = body.gameId?.trim();
+  const requestedGameId = body.gameId;
   const game = requestedGameId
     ? games.find((g) => g.orderGameId === requestedGameId)
     : games[0];
@@ -347,7 +362,7 @@ export async function POST(request: Request) {
   // verified against anything (see the note above), so this only steers WHICH
   // of this order's own accounts is asked about. An order still cannot reach
   // an account it was not allocated.
-  const pinnedUsername = body.username?.trim();
+  const pinnedUsername = body.username;
   const targetAccount = pinnedUsername
     ? { ...game.account, username: pinnedUsername }
     : game.account;
@@ -361,9 +376,31 @@ export async function POST(request: Request) {
   // It bypasses the cache and therefore always spends a redemption, which is
   // why it is opt-in: an ordinary press should be free when the value has not
   // changed. See lib/code-source/cache.ts.
+  // Forced refresh is rate-limited per GameShare order from the supplier
+  // ledger: inside REFRESH_COOLDOWN_MS of the last real fetch it is served
+  // cache-first instead, so a refresh loop cannot drain the supplier order's
+  // few redemptions (lib/lookup-input.ts). Only read when refresh is asked.
+  let forceRefresh = false;
+  if (body.refresh) {
+    let lastFetchAtMs: number | null = null;
+    try {
+      const { data: last } = await supabase
+        .from("supplier_code_log")
+        .select("fetched_at")
+        .eq("order_id", verification.orderId!)
+        .order("fetched_at", { ascending: false })
+        .limit(1);
+      const at = (last as Array<{ fetched_at: string }> | null)?.[0]?.fetched_at;
+      lastFetchAtMs = at ? new Date(at).getTime() : null;
+    } catch {
+      lastFetchAtMs = null; // ledger unreadable: behave as before
+    }
+    forceRefresh = shouldHonourRefresh(true, lastFetchAtMs, Date.now());
+  }
+
   const lookup = await lookupCode(
     targetAccount,
-    { forceRefresh: body.refresh === true },
+    { forceRefresh },
     {
       supplierSite: game.supplierSite,
       supplierOrderId: game.supplierOrderId,

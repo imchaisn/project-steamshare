@@ -12,6 +12,7 @@
 
 import { createAdminClient } from "@/utils/supabase/admin";
 import { encrypt, decrypt } from "@/lib/encryption";
+import { getValidAccessTokenWith } from "@/lib/shopee-token-refresh";
 
 const enc = new TextEncoder();
 
@@ -194,6 +195,8 @@ interface StoredShopToken {
   refreshToken: string;
   accessTokenExpiresAt: Date;
   refreshTokenExpiresAt: Date;
+  /** Raw updated_at as stored — the refresh claim compares against it. */
+  updatedAt: string;
 }
 
 /**
@@ -214,6 +217,7 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
     refreshToken: await decrypt(data.refresh_token_enc),
     accessTokenExpiresAt: new Date(data.access_token_expires_at),
     refreshTokenExpiresAt: new Date(data.refresh_token_expires_at),
+    updatedAt: String(data.updated_at),
   };
 }
 
@@ -223,25 +227,31 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
  * access_token window is only 4h, so calls that don't check this will
  * intermittently fail auth for no visible reason).
  *
- * NOTE: refresh_token is single-use and rotates on every refresh call
- * (spec §1.6) — concurrent callers of this function will race and can
- * invalidate each other's refresh. Fine for Steamshare's current traffic;
- * revisit with a lock/single-writer job if refresh calls ever overlap.
+ * refresh_token is single-use and rotates on every refresh (spec §1.6), and
+ * the webhook, chat sweep, follow-up and boost jobs all call this. The
+ * refresh is therefore CLAIMED with a conditional update on updated_at so
+ * only one caller refreshes, and the save is retried — see
+ * lib/shopee-token-refresh.ts (finding 2026-12-08).
  */
 export async function getValidAccessToken(shopId?: number): Promise<string> {
-  const stored = await getStoredShopToken(shopId);
-  if (!stored) {
-    throw new Error(
-      "No Shopee shop token on file — complete the authorization flow first (see /api/admin/shopee/auth-url).",
-    );
-  }
-
-  const bufferMs = 15 * 60 * 1000;
-  if (stored.accessTokenExpiresAt.getTime() - Date.now() > bufferMs) {
-    return stored.accessToken;
-  }
-
-  const refreshed = await refreshShopToken(stored.refreshToken, stored.shopId);
-  await saveShopToken(stored.shopId, refreshed.accessToken, refreshed.refreshToken, refreshed.expireIn);
-  return refreshed.accessToken;
+  return getValidAccessTokenWith({
+    read: () => getStoredShopToken(shopId),
+    claim: async (id, expectedUpdatedAt) => {
+      const supabase = createAdminClient();
+      const { data, error } = await supabase
+        .from("shopee_auth")
+        .update({ updated_at: new Date().toISOString() })
+        .eq("shop_id", id)
+        .eq("updated_at", expectedUpdatedAt)
+        .select("shop_id");
+      if (error) throw new Error(`Failed to claim the Shopee token refresh: ${error.message}`);
+      return Boolean(data && data.length > 0);
+    },
+    refresh: refreshShopToken,
+    save: saveShopToken,
+    encrypt,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    now: () => Date.now(),
+    log: (line) => console.error(line),
+  });
 }

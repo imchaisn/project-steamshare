@@ -93,6 +93,54 @@ const DEFAULT_BATCH_LIMIT = 25;
  */
 const CANDIDATE_SCAN_LIMIT = 200;
 
+/**
+ * Wall-clock budget for one run. The route's maxDuration is 60 s; a run now
+ * makes a review lookup per item, then per row a claim, an order-detail read
+ * and a send (up to three attempts under a 10 s timeout). If Vercel kills the
+ * function between a claim and its send, that row looks sent forever. So no
+ * NEW row is claimed once this much time has passed; the rest wait for the
+ * next run. Finding 2026-12-08.
+ */
+export const FOLLOW_UP_RUN_BUDGET_MS = 40_000;
+
+export function withinRunBudget(startedAtMs: number, nowMs: number): boolean {
+  return nowMs - startedAtMs <= FOLLOW_UP_RUN_BUDGET_MS;
+}
+
+/**
+ * Written to follow_up_error at claim time and cleared once the send is
+ * settled. A row that still carries it was claimed by a run that died before
+ * it could send — visible, instead of indistinguishable from a success.
+ */
+export const FOLLOW_UP_CLAIM_MARKER =
+  "claimed; send pending (if this stays, the run was killed before sending)";
+
+/**
+ * Whether an order's CURRENT Shopee status allows the follow-up.
+ *
+ * The message asks the buyer to tap "Order Received" and rate. That is only
+ * sensible once the order is shipped and not in dispute:
+ *   - send  — SHIPPED, TO_CONFIRM_RECEIVE, COMPLETED.
+ *   - never — IN_CANCEL, TO_RETURN, CANCELLED. Asking for a rating during a
+ *             cancel/return is the surest way to a 1-star review and reads
+ *             badly in a Shopee dispute. Latched as done without sending.
+ *   - later — anything else (not shipped yet, or a status we do not know).
+ *             Released for a later run; the attempt cap retires it.
+ * Finding 2026-12-08: the status was fetched and never checked.
+ */
+export type FollowUpStatusDecision = "send" | "never" | "later";
+
+export function followUpStatusDecision(orderStatus: string): FollowUpStatusDecision {
+  const status = orderStatus.trim().toUpperCase();
+  if (status === "SHIPPED" || status === "TO_CONFIRM_RECEIVE" || status === "COMPLETED") {
+    return "send";
+  }
+  if (status === "IN_CANCEL" || status === "TO_RETURN" || status === "CANCELLED") {
+    return "never";
+  }
+  return "later";
+}
+
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
@@ -210,6 +258,8 @@ export async function sendPendingFollowUps(options?: {
   const now = options?.now ?? new Date();
   const limit = options?.limit ?? DEFAULT_BATCH_LIMIT;
   const summary: FollowUpRunSummary = { scanned: 0, sent: 0, failed: 0, skipped: 0, alreadyReviewed: 0, details: [] };
+  // Measured from the very start, so slow review lookups count against it too.
+  const startedAtMs = Date.now();
 
   const supabase = await getAdminClient();
   const { AUTOMATED_ORDER_SOURCE } = await import("./fulfillment");
@@ -311,6 +361,11 @@ export async function sendPendingFollowUps(options?: {
   }
 
   for (const row of rows) {
+    if (!withinRunBudget(startedAtMs, Date.now())) {
+      summary.skipped += 1;
+      summary.details.push(`${row.shopee_order_id}: run time budget used up; left for the next run.`);
+      continue;
+    }
     try {
       await followUpOnce(supabase, row, now, summary);
     } catch (err) {
@@ -342,7 +397,7 @@ async function followUpOnce(
     .update({
       follow_up_sent_at: now.toISOString(),
       follow_up_attempts: (row.follow_up_attempts ?? 0) + 1,
-      follow_up_error: null,
+      follow_up_error: FOLLOW_UP_CLAIM_MARKER,
     })
     .eq("id", row.id)
     .is("follow_up_sent_at", null)
@@ -371,16 +426,36 @@ async function followUpOnce(
   // path. One extra call on a daily batch of a handful of orders is the
   // cheaper trade by a wide margin.
   let buyerUserId: number | null = null;
+  let orderStatus = "";
   try {
     const { getOrderDetail } = await import("./shopee-api");
     const detail = await getOrderDetail(orderSn);
     buyerUserId = detail.buyerUserId;
+    orderStatus = detail.orderStatus;
   } catch (err) {
     const detail = `${orderSn}: could not read the order detail to find the buyer (${
       err instanceof Error ? err.message : String(err)
     }); released for a later run.`;
     console.error(`[follow-up] ${detail}`);
     await releaseLatch(supabase, row.id, detail, summary, "failed");
+    return;
+  }
+
+  // ── 2b. Is the order in a state where asking makes sense? ──────────────
+  const decision = followUpStatusDecision(orderStatus);
+  if (decision === "never") {
+    const note = `order is ${orderStatus} (cancel/return); not asked`;
+    console.info(`[follow-up] ${orderSn}: ${note}`);
+    // Latch KEPT (follow_up_sent_at stays set), so it never comes back.
+    await recordError(supabase, row.id, note);
+    summary.skipped += 1;
+    summary.details.push(`${orderSn}: ${note}`);
+    return;
+  }
+  if (decision === "later") {
+    const detail = `${orderSn}: order is ${orderStatus || "(no status)"}, not shipped/completed yet; released for a later run.`;
+    console.info(`[follow-up] ${detail}`);
+    await releaseLatch(supabase, row.id, detail, summary, "skipped");
     return;
   }
 
@@ -402,6 +477,8 @@ async function followUpOnce(
   // ── 4. Keep or release ──────────────────────────────────────────────────
   if (result.sent) {
     console.info(`[follow-up] ${orderSn} sent: ${result.detail}`);
+    // Clear the claim marker: the send is settled.
+    await recordError(supabase, row.id, null);
     summary.sent += 1;
     summary.details.push(`${orderSn}: sent`);
     return;
@@ -475,7 +552,7 @@ async function releaseLatch(
 async function recordError(
   supabase: AdminClient,
   orderRowId: string,
-  detail: string,
+  detail: string | null,
 ): Promise<void> {
   const { error } = await supabase
     .from("orders")

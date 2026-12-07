@@ -33,27 +33,43 @@ async function importKey(secret: string): Promise<CryptoKey> {
 }
 
 /** Create a signed cookie value: `v1.<timestamp>.<hmac_hex>` */
-export async function signSession(secret: string): Promise<string> {
-  const payload = `v1.${Date.now()}`;
+export async function signSession(secret: string, nowMs: number = Date.now()): Promise<string> {
+  const payload = `v1.${nowMs}`;
   const key = await importKey(secret);
   const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
   return `${payload}.${hex(sigBuf)}`;
 }
 
+/** Clock skew tolerated for a timestamp slightly in the future. */
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 /**
  * Verify a signed cookie value.
- * Returns true if the HMAC is valid. Does not enforce expiry —
- * the 30-day Max-Age on the cookie handles that browser-side.
+ *
+ * Returns true only if the HMAC is valid AND the signed timestamp is no
+ * older than COOKIE_MAX_AGE (and not in the future). Before 2026-12-08 the
+ * timestamp was never read and the 30-day Max-Age was only a browser hint,
+ * so a cookie copied once (infostealer, shared HAR file) stayed valid until
+ * AUTH_SECRET was rotated. Rotating AUTH_SECRET is still the way to revoke
+ * every session at once.
  */
 export async function verifySession(
   value: string,
   secret: string,
+  nowMs: number = Date.now(),
 ): Promise<boolean> {
   const lastDot = value.lastIndexOf(".");
   if (lastDot === -1) return false;
 
   const payload = value.slice(0, lastDot);
   const sigHex = value.slice(lastDot + 1);
+
+  const match = /^v1\.(\d{1,16})$/.exec(payload);
+  if (!match) return false;
+  const issuedAt = Number(match[1]);
+  if (!Number.isFinite(issuedAt)) return false;
+  if (issuedAt > nowMs + FUTURE_SKEW_MS) return false;
+  if (nowMs - issuedAt > COOKIE_MAX_AGE * 1000) return false;
 
   try {
     const key = await importKey(secret);

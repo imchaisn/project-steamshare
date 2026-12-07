@@ -36,10 +36,12 @@ import { sendPendingFollowUps } from "@/lib/follow-up";
  */
 
 /**
- * Vercel's Hobby plan caps a function at 60s. The sweep makes two Shopee calls
- * per order and lib/shopee-chat.ts throttles itself to one call per 250ms, so
- * the default batch of 25 fits comfortably; the cap is here so a slow Shopee
- * cannot hold the function open at the platform default instead.
+ * Vercel's Hobby plan caps a function at 60s. A run now makes a review lookup
+ * per item plus, per order, a claim, an order-detail read and a send that can
+ * retry — so a full batch of 25 does NOT always fit. lib/follow-up.ts stops
+ * claiming new rows after FOLLOW_UP_RUN_BUDGET_MS (40 s) and every Shopee call
+ * has a 10 s timeout, so the function is not killed between a claim and its
+ * send; rows left over wait for the next run.
  */
 export const maxDuration = 60;
 

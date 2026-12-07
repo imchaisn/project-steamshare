@@ -124,3 +124,46 @@ test("leaves a usable window between eligible and too old", () => {
   const { readyBefore, notOlderThan } = followUpWindow(now);
   assert.ok(notOlderThan < readyBefore, "the window must not be inverted");
 });
+
+// ── Order status gate (finding 2026-12-08) ───────────────────────────────
+// The follow-up asks for "Order Received" and a rating. It must never go to
+// an order that is being cancelled, returned, or is already cancelled.
+
+test("only shipped / awaiting-receipt / completed orders are asked", async () => {
+  const { followUpStatusDecision } = await import("./follow-up.ts");
+  assert.equal(followUpStatusDecision("SHIPPED"), "send");
+  assert.equal(followUpStatusDecision("TO_CONFIRM_RECEIVE"), "send");
+  assert.equal(followUpStatusDecision("COMPLETED"), "send");
+});
+
+test("a cancel, return or cancelled order is latched as done and never asked", async () => {
+  const { followUpStatusDecision } = await import("./follow-up.ts");
+  assert.equal(followUpStatusDecision("IN_CANCEL"), "never");
+  assert.equal(followUpStatusDecision("TO_RETURN"), "never");
+  assert.equal(followUpStatusDecision("CANCELLED"), "never");
+  assert.equal(followUpStatusDecision(" to_return "), "never");
+});
+
+test("a not-yet-shipped or unknown status is held for a later run, not sent", async () => {
+  const { followUpStatusDecision } = await import("./follow-up.ts");
+  assert.equal(followUpStatusDecision("READY_TO_SHIP"), "later");
+  assert.equal(followUpStatusDecision("PROCESSED"), "later");
+  assert.equal(followUpStatusDecision("SOMETHING_NEW"), "later");
+});
+
+// ── Run budget (finding 2026-12-08) ──────────────────────────────────────
+// The route has maxDuration = 60. A run killed between a claim and its send
+// left a row that looked sent. Stop claiming well before the limit.
+
+test("the run stops claiming new rows before the function's 60 s limit", async () => {
+  const { FOLLOW_UP_RUN_BUDGET_MS, withinRunBudget } = await import("./follow-up.ts");
+  assert.ok(FOLLOW_UP_RUN_BUDGET_MS <= 40_000);
+  assert.equal(withinRunBudget(0, 1_000), true);
+  assert.equal(withinRunBudget(0, FOLLOW_UP_RUN_BUDGET_MS + 1), false);
+});
+
+test("a claimed row carries a visible marker until the send is settled", async () => {
+  const { FOLLOW_UP_CLAIM_MARKER } = await import("./follow-up.ts");
+  assert.match(FOLLOW_UP_CLAIM_MARKER, /claimed/i);
+  assert.match(FOLLOW_UP_CLAIM_MARKER, /pending/i);
+});

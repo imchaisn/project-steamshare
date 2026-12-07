@@ -403,6 +403,67 @@ export function selectCandidates(
   return { candidates, stale };
 }
 
+/**
+ * Run one send and never let it throw. The send path fetches and may REFRESH
+ * the shop token; a refresh failure used to escape runChatSweep and drop the
+ * whole run's results, escalations and stale warnings, and skip every later
+ * thread (finding 2026-12-08). Now a throw is one failed send.
+ */
+export async function sendSafely(
+  send: () => Promise<{ ok: boolean; detail: string }>,
+): Promise<{ ok: boolean; detail: string }> {
+  try {
+    return await send();
+  } catch (e) {
+    return { ok: false, detail: `send failed before reaching Shopee: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** How many threads one run may READ, separate from how many it may answer. */
+export const MAX_THREAD_READS = 20;
+
+export interface ThreadRead {
+  messages: ChatMessage[];
+  /** alreadyAutoAssisted() said yes: the buyer needs a human, not a 2nd reply. */
+  alreadyAssisted: boolean;
+}
+
+export interface GatheredThreads {
+  pending: Array<{ candidate: Candidate; messages: ChatMessage[] }>;
+  skipped: Candidate[];
+  errors: Array<{ candidate: Candidate; detail: string }>;
+}
+
+/**
+ * Phase A of the sweep: read threads, newest candidates first, until `limit`
+ * of them actually need a reply, or `maxReads` threads have been read.
+ *
+ * Before 2026-12-08 the loop read only the first `limit` candidates, so
+ * threads that were skipped (already auto-assisted) or unreadable used up
+ * reply slots. With runs hours apart, the candidates behind them could age
+ * past maxAgeHours and never be answered although there was spare capacity.
+ */
+export async function gatherThreadsToAnswer(
+  candidates: Candidate[],
+  readThread: (c: Candidate) => Promise<ThreadRead>,
+  opts: { limit: number; maxReads: number },
+): Promise<GatheredThreads> {
+  const out: GatheredThreads = { pending: [], skipped: [], errors: [] };
+  let reads = 0;
+  for (const c of candidates) {
+    if (out.pending.length >= opts.limit || reads >= opts.maxReads) break;
+    reads += 1;
+    try {
+      const t = await readThread(c);
+      if (t.alreadyAssisted) out.skipped.push(c);
+      else out.pending.push({ candidate: c, messages: t.messages });
+    } catch (e) {
+      out.errors.push({ candidate: c, detail: String(e) });
+    }
+  }
+  return out;
+}
+
 /* ── Impure section ──────────────────────────────────────────────────────── */
 
 export interface SweepOptions extends SelectOptions {
@@ -529,11 +590,22 @@ async function shopeeSend(toId: string, text: string): Promise<{ ok: boolean; de
   const { SHOPEE_API_HOST } = await import("@/lib/shopee-api");
 
   const path = "/api/v2/sellerchat/send_message";
-  const stored = await getStoredShopToken();
-  if (!stored) return { ok: false, detail: "no authorized Shopee shop on file" };
+  // Token read, refresh and signing can all throw (a failed refresh, a decrypt
+  // error, a missing partner key). Caught here, so one failure stays with one
+  // send; runChatSweep also wraps every send in sendSafely().
+  let stored: Awaited<ReturnType<typeof getStoredShopToken>>;
+  let accessToken: string;
+  let signed: { timestamp: number; sign: string };
+  try {
+    stored = await getStoredShopToken();
+    if (!stored) return { ok: false, detail: "no authorized Shopee shop on file" };
+    accessToken = await getValidAccessToken(stored.shopId);
+    signed = await signShopRequest(path, accessToken, stored.shopId);
+  } catch (e) {
+    return { ok: false, detail: `could not get a Shopee token to send: ${e instanceof Error ? e.message : String(e)}` };
+  }
   const shopId = stored.shopId;
-  const accessToken = await getValidAccessToken(shopId);
-  const { timestamp, sign } = await signShopRequest(path, accessToken, shopId);
+  const { timestamp, sign } = signed;
 
   const q = new URLSearchParams({
     partner_id: String(process.env.SHOPEE_PARTNER_ID ?? ""),
@@ -694,28 +766,30 @@ export async function runChatSweep(overrides: Partial<SweepOptions> = {}): Promi
   });
 
   // ── Phase A: read threads, apply the loop guard ─────────────────────────
-  const pending: Pending[] = [];
-  for (const c of candidates.slice(0, opts.limit)) {
-    try {
+  const gathered = await gatherThreadsToAnswer(
+    candidates,
+    async (c) => {
       await sleep(CALL_SPACING_MS);
       const msgs = await shopeeGet("/api/v2/sellerchat/get_message", {
         conversation_id: c.conversationId,
       });
       if (msgs.error) throw new Error(msgs.error);
       const messages = (msgs.response?.messages ?? []) as ChatMessage[];
-      if (alreadyAutoAssisted(messages, c.buyerId)) {
-        results.push({
-          ...base(c),
-          action: "skipped_already_assisted",
-          detail: "auto-assist already sent and the buyer wrote again — needs a human",
-        });
-        continue;
-      }
-      pending.push({ candidate: c, messages });
-    } catch (e) {
-      results.push({ ...base(c), action: "error", detail: `could not read thread, so did not reply: ${String(e)}` });
-    }
+      return { messages, alreadyAssisted: alreadyAutoAssisted(messages, c.buyerId) };
+    },
+    { limit: opts.limit, maxReads: Math.max(opts.limit, MAX_THREAD_READS) },
+  );
+  for (const c of gathered.skipped) {
+    results.push({
+      ...base(c),
+      action: "skipped_already_assisted",
+      detail: "auto-assist already sent and the buyer wrote again — needs a human",
+    });
   }
+  for (const e of gathered.errors) {
+    results.push({ ...base(e.candidate), action: "error", detail: `could not read thread, so did not reply: ${e.detail}` });
+  }
+  const pending: Pending[] = gathered.pending;
 
   // ── Phase B: build a body for each pending thread ───────────────────────
   interface Built {
@@ -814,7 +888,7 @@ export async function runChatSweep(overrides: Partial<SweepOptions> = {}): Promi
       continue;
     }
     await sleep(CALL_SPACING_MS);
-    const outcome = await shopeeSend(b.candidate.buyerId, b.body);
+    const outcome = await sendSafely(() => shopeeSend(b.candidate.buyerId, b.body));
     if (outcome.ok) sent += 1;
     results.push({
       ...base(b.candidate),

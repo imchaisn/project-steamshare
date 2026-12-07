@@ -108,6 +108,29 @@ export type LookupOutcome = "success" | "unavailable" | "failure" | "blocked";
 /** Outcomes costing FAILED_ATTEMPT_WEIGHT rather than SUCCESSFUL_ATTEMPT_WEIGHT. */
 export const HEAVY_OUTCOMES: readonly LookupOutcome[] = ["failure", "blocked"];
 
+/**
+ * Outcome written to a lookup_attempts row RESERVED before the check, and
+ * overwritten with the real outcome when the request finishes. Counted at the
+ * light weight (it is not in HEAVY_OUTCOMES). A request killed mid-flight
+ * leaves its row "pending", which still counts — the safe direction.
+ * `outcome` is plain text in 0004, so no migration is needed.
+ */
+export const PENDING_OUTCOME = "pending";
+
+/**
+ * Does this bucket's score block the request?
+ *
+ * `selfIncluded` is true when the request reserved its own row before the
+ * check (the normal path since 2026-12-08), so the score already contains
+ * this request at SUCCESSFUL_ATTEMPT_WEIGHT; taking it back out keeps the
+ * documented rule "exactly `limit` successful attempts fit in a window".
+ * False is the old path (reservation failed): the score is history only.
+ */
+export function isOverLimit(score: number, limit: number, selfIncluded: boolean): boolean {
+  const history = selfIncluded ? score - SUCCESSFUL_ATTEMPT_WEIGHT : score;
+  return history >= limit;
+}
+
 export type RateLimitScope = "order" | "ip";
 
 export interface RateLimitResult {

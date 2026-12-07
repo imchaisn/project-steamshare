@@ -77,6 +77,17 @@ export const AUTOMATED_ORDER_SOURCE = "shopee_push";
  */
 const NO_MODEL_ID = 0;
 
+/**
+ * Load-count paging (allocateAccountGame). 1000 matches PostgREST's default
+ * max-rows: a short page means "no more rows". If max-rows is ever set LOWER
+ * than this, lower this too, or the count stops after one page.
+ */
+const LOAD_PAGE_SIZE = 1000;
+/** Hard stop: 100 pages = 100k lines for one game's accounts. */
+const LOAD_MAX_PAGES = 100;
+/** Ids per `.in("id", ...)` request: ~150 UUIDs is ~5.5 KB of URL. */
+const VERIFIED_CHECK_CHUNK = 150;
+
 /** Steam accounts in any other status must never be handed to a new buyer. */
 const ELIGIBLE_ACCOUNT_STATUS = "active";
 
@@ -200,6 +211,11 @@ export interface FulfilledGame {
    * /api/lookup to say which game it wants a code for.
    */
   orderGameId: string;
+  /**
+   * The allocated account_games row, or null for a PLACEHOLDER line (an item
+   * the buyer paid for that could not be served — see insertGameLines).
+   */
+  accountGameId: string | null;
   gameTitle: string | null;
   steamUsername: string | null;
   /**
@@ -341,13 +357,19 @@ async function resolveAccountGame(
  * which is exactly the loop we're trying to break. Seeing >= 1 row is enough
  * to know this order is already fulfilled.
  */
+interface ExistingOrder {
+  id: string;
+  account_game_id: string | null;
+  source: string | null;
+}
+
 async function findExistingOrder(
   supabase: AdminClient,
   orderSn: string,
-): Promise<{ id: string; account_game_id: string | null } | null> {
+): Promise<ExistingOrder | null> {
   const { data, error } = await supabase
     .from("orders")
-    .select("id, account_game_id")
+    .select("id, account_game_id, source")
     .eq("shopee_order_id", orderSn)
     .order("created_at", { ascending: true })
     .limit(2);
@@ -371,7 +393,7 @@ async function findExistingOrder(
     );
   }
 
-  return data[0] as { id: string; account_game_id: string | null };
+  return data[0] as ExistingOrder;
 }
 
 /** One `shopee_listings` row, as this module needs it. */
@@ -568,59 +590,77 @@ async function allocateAccountGame(
   // resolveAccountGame() records: the embed's return shape depends on how
   // PostgREST infers the FK, and getting it wrong fails silently as
   // `undefined`. 0014 indexes order_games (account_game_id) for this read.
-  const { data: gameRows, error: gameRowsError } = await supabase
-    .from("order_games")
-    .select("account_game_id, order_id")
-    .in(
-      "account_game_id",
-      candidates.map((c) => c.id),
-    );
+  // ── PAGED, AND NO HUGE ID LISTS (finding 2026-12-08) ────────────────────
+  // This used to read every order_games row for the candidates in one request
+  // — silently truncated at PostgREST's max-rows (1000 by default), which
+  // undercounted load and broke the waterfall cap — and then sent every
+  // distinct order id back in ONE `.in("id", ...)` URL, which grows with
+  // lifetime sales until the gateway answers 414 and fulfilOrder throws on
+  // every retry of a paid order. Now the read is paged by `.range()` in a
+  // stable order, and the verified check is chunked. The proper fix is an
+  // RPC that counts in SQL; that needs a migration (owner action).
+  const candidateIds = candidates.map((c) => c.id);
+  const rowsForCandidates: Array<{ account_game_id: string | null; order_id: string }> = [];
+  for (let page = 0; page < LOAD_MAX_PAGES; page++) {
+    const from = page * LOAD_PAGE_SIZE;
+    const { data: gameRows, error: gameRowsError } = await supabase
+      .from("order_games")
+      .select("id, account_game_id, order_id")
+      .in("account_game_id", candidateIds)
+      .order("id", { ascending: true })
+      .range(from, from + LOAD_PAGE_SIZE - 1);
 
-  if (gameRowsError) {
-    // PRE-0014 FALLBACK. Count from the legacy mirror instead, which is what
-    // this function did before 0014 — correct while every order holds exactly
-    // one game, which is true by definition when order_games does not exist.
-    if (isMissingOrderGames(gameRowsError)) {
-      warnLegacyMode("allocateAccountGame");
-      const { data: legacyOrders, error: legacyError } = await supabase
-        .from("orders")
-        .select("account_game_id")
-        .eq("verified", true)
-        .in("account_game_id", candidates.map((c) => c.id));
-      if (legacyError) {
-        throw new Error(
-          `Failed to count existing orders per account: ${legacyError.message}`,
-        );
+    if (gameRowsError) {
+      // PRE-0014 FALLBACK. Count from the legacy mirror instead, which is what
+      // this function did before 0014 — correct while every order holds exactly
+      // one game, which is true by definition when order_games does not exist.
+      if (page === 0 && isMissingOrderGames(gameRowsError)) {
+        warnLegacyMode("allocateAccountGame");
+        const { data: legacyOrders, error: legacyError } = await supabase
+          .from("orders")
+          .select("account_game_id")
+          .eq("verified", true)
+          .in("account_game_id", candidates.map((c) => c.id));
+        if (legacyError) {
+          throw new Error(
+            `Failed to count existing orders per account: ${legacyError.message}`,
+          );
+        }
+        const legacyLoad = new Map<string, number>();
+        for (const candidate of candidates) legacyLoad.set(candidate.id, 0);
+        for (const row of (legacyOrders ?? []) as Array<{ account_game_id: string | null }>) {
+          if (!row.account_game_id) continue;
+          legacyLoad.set(row.account_game_id, (legacyLoad.get(row.account_game_id) ?? 0) + 1);
+        }
+        return chooseAccountGame(candidates, legacyLoad, accountMaxBuyers());
       }
-      const legacyLoad = new Map<string, number>();
-      for (const candidate of candidates) legacyLoad.set(candidate.id, 0);
-      for (const row of (legacyOrders ?? []) as Array<{ account_game_id: string | null }>) {
-        if (!row.account_game_id) continue;
-        legacyLoad.set(row.account_game_id, (legacyLoad.get(row.account_game_id) ?? 0) + 1);
-      }
-      return chooseAccountGame(candidates, legacyLoad, accountMaxBuyers());
+      throw new Error(
+        `Failed to count existing order games per account: ${gameRowsError.message}`,
+      );
     }
-    throw new Error(
-      `Failed to count existing order games per account: ${gameRowsError.message}`,
-    );
-  }
 
-  const rowsForCandidates = ((gameRows ?? []) as Array<{
-    account_game_id: string | null;
-    order_id: string;
-  }>).filter((r) => r.account_game_id);
+    const batch = (gameRows ?? []) as Array<{ account_game_id: string | null; order_id: string }>;
+    for (const r of batch) if (r.account_game_id) rowsForCandidates.push(r);
+    if (batch.length < LOAD_PAGE_SIZE) break;
+    if (page === LOAD_MAX_PAGES - 1) {
+      console.error(
+        `[fulfillment] load count for game ${gameId} stopped at ${LOAD_MAX_PAGES} pages; ` +
+          `the waterfall may undercount. Move the count into an RPC.`,
+      );
+    }
+  }
 
   // Only VERIFIED orders count against an account, matching the previous
   // behaviour: an unverified row is a placeholder, not a buyer occupying a
-  // seat.
+  // seat. Checked in chunks so no single URL carries thousands of ids.
   const verifiedOrderIds = new Set<string>();
   const orderIds = Array.from(new Set(rowsForCandidates.map((r) => r.order_id)));
-  if (orderIds.length > 0) {
+  for (let i = 0; i < orderIds.length; i += VERIFIED_CHECK_CHUNK) {
     const { data: verifiedRows, error: verifiedError } = await supabase
       .from("orders")
       .select("id")
       .eq("verified", true)
-      .in("id", orderIds);
+      .in("id", orderIds.slice(i, i + VERIFIED_CHECK_CHUNK));
 
     if (verifiedError) {
       throw new Error(
@@ -667,6 +707,7 @@ async function legacyGamesFor(
       // The order row id doubles as the game handle in legacy mode, matching
       // verifyShopeeOrder()'s fallback so both halves agree.
       orderGameId: orderRowId,
+      accountGameId,
       gameTitle: resolved.gameTitle,
       steamUsername: resolved.steamUsername,
       steamPassword: resolved.steamPassword,
@@ -722,6 +763,7 @@ async function readOrderGames(
         // build a message from it (no title, no username).
         return {
           orderGameId: row.id,
+          accountGameId: null,
           gameTitle: null,
           steamUsername: null,
           steamPassword: null,
@@ -731,6 +773,7 @@ async function readOrderGames(
       const resolved = await resolveAccountGame(supabase, row.account_game_id);
       return {
         orderGameId: row.id,
+        accountGameId: row.account_game_id,
         gameTitle: resolved.gameTitle,
         steamUsername: resolved.steamUsername,
         steamPassword: resolved.steamPassword,
@@ -738,6 +781,217 @@ async function readOrderGames(
       };
     }),
   );
+}
+
+/** One game on an order and the account_games row it was given. */
+interface Allocation {
+  gameId: string;
+  accountGameId: string;
+  item: FulfillmentItem;
+}
+
+export interface FulfillOrderDeps {
+  /** Injected in tests; production uses the service-role client. */
+  supabase?: AdminClient;
+}
+
+/** Postgres unique_violation. */
+function isUniqueViolation(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as { code?: string }).code === "23505");
+}
+
+/**
+ * The items to record as placeholder lines: unallocated games' items, then
+ * unmatched items. Deduped on (item_id, model_id) — 0014's partial unique
+ * index — and never repeating an allocated line's key.
+ */
+function placeholderItemsFor(
+  allocations: Allocation[],
+  unallocated: MatchedItem[],
+  unmatched: FulfillmentItem[],
+): FulfillmentItem[] {
+  const seen = new Set(allocations.map((a) => `${a.item.itemId}:${a.item.modelId}`));
+  const out: FulfillmentItem[] = [];
+  for (const item of [...unallocated.map((m) => m.item), ...unmatched]) {
+    const key = `${item.itemId}:${item.modelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Insert one line per allocated game, then one placeholder per unserved
+ * item, in a SINGLE statement (all-or-nothing). Pricing (0016) rides on the
+ * same rows; if those columns do not exist yet, retry ONCE without them
+ * rather than lose the lines — see lib/order-pricing.ts.
+ *
+ * A PLAIN INSERT, not an upsert: the conflict target would be 0014's PARTIAL
+ * unique index (order_id, shopee_item_id, shopee_model_id) WHERE
+ * shopee_item_id IS NOT NULL, which PostgREST cannot express (42P10). The
+ * index stays as the backstop that turns a concurrent duplicate write into
+ * 23505, which callers treat as "someone else wrote these lines".
+ *
+ * supplier_site / supplier_order_id are left null: the automated path has
+ * no per-game supplier mapping, so each game falls back to its account's own
+ * default (see 0012's resolution order).
+ */
+async function insertGameLines(
+  supabase: AdminClient,
+  orderRowId: string,
+  allocations: Allocation[],
+  placeholders: FulfillmentItem[],
+): Promise<{ error: { code?: string; message: string } | null }> {
+  const rows = (withPricing: boolean) => [
+    ...allocations.map((a, index) => ({
+      order_id: orderRowId,
+      account_game_id: a.accountGameId,
+      shopee_item_id: a.item.itemId,
+      shopee_model_id: a.item.modelId,
+      position: index,
+      ...(withPricing ? orderGamePricingColumns(a.item) : {}),
+    })),
+    ...placeholders.map((item, index) => ({
+      order_id: orderRowId,
+      account_game_id: null,
+      shopee_item_id: item.itemId,
+      shopee_model_id: item.modelId,
+      position: allocations.length + index,
+      ...(withPricing ? orderGamePricingColumns(item) : {}),
+    })),
+  ];
+
+  let { error } = await supabase.from("order_games").insert(rows(true));
+  if (error && isMissingPricingColumns(error)) {
+    warnPricingLegacyMode("fulfillOrder");
+    ({ error } = await supabase.from("order_games").insert(rows(false)));
+  }
+  return { error };
+}
+
+/**
+ * Step 1's answer for an order that already has an `orders` row.
+ *
+ * Normally a pure read: `already_exists` with the recorded lines.
+ *
+ * THE REPAIR (finding 2026-12-08). The orders row and its lines are two
+ * requests, not one transaction. If the lines insert failed — or the
+ * serverless instance died between the two — the order was left with a row
+ * and NO lines. Every later push then got `already_exists` with zero games:
+ * nothing was delivered, the order was still auto-shipped, the push was
+ * ACKed, and games 2..N were never allocated at all. So for an AUTOMATED
+ * order with zero lines this re-runs mapping + allocation and writes the
+ * lines now. The first game keeps the account the legacy mirror already
+ * points at (the buyer's lookup has been serving it in the meantime).
+ * If nothing can be allocated, or the write fails, it THROWS: the webhook
+ * NACKs and does not ship, and Shopee retries.
+ *
+ * A concurrent push doing the same repair is safe: both inserts are single
+ * statements on the partial unique index, so one wins and the other gets
+ * 23505 and reads the winner's lines.
+ *
+ * The real fix is one SQL function that writes the order and its lines in a
+ * transaction; that needs a migration (owner action).
+ */
+async function existingOrderResult(
+  supabase: AdminClient,
+  existing: ExistingOrder,
+  orderSn: string,
+  items: FulfillmentItem[],
+): Promise<FulfillOrderResult> {
+  const games = await readOrderGames(supabase, existing.id);
+  if (games.length > 0 || existing.source !== AUTOMATED_ORDER_SOURCE) {
+    return {
+      status: "already_exists",
+      orderRowId: existing.id,
+      games,
+      unmatchedItems: [],
+      unallocatedGameIds: [],
+    };
+  }
+
+  console.error(
+    `[fulfillment] ordersn=${orderSn} has an automated orders row but NO game lines ` +
+      `(an earlier attempt died between the two writes). Writing them now.`,
+  );
+
+  const { matched, unmatched } = await mapItemsToGames(supabase, items);
+
+  // Which game does the legacy mirror belong to, and is its account usable?
+  let mirrorGameId: string | null = null;
+  if (existing.account_game_id) {
+    const { data: ag } = await supabase
+      .from("account_games")
+      .select("id, account_id, game_id")
+      .eq("id", existing.account_game_id)
+      .maybeSingle();
+    const mirror = ag as { account_id: string; game_id: string } | null;
+    if (mirror) {
+      const { data: acc } = await supabase
+        .from("steam_accounts")
+        .select("id, status")
+        .eq("id", mirror.account_id)
+        .maybeSingle();
+      if ((acc as { status: string | null } | null)?.status === ELIGIBLE_ACCOUNT_STATUS) {
+        mirrorGameId = mirror.game_id;
+      }
+    }
+  }
+
+  const allocations: Allocation[] = [];
+  const unallocated: MatchedItem[] = [];
+  for (const m of matched) {
+    if (mirrorGameId !== null && m.gameId === mirrorGameId && existing.account_game_id) {
+      allocations.push({ gameId: m.gameId, accountGameId: existing.account_game_id, item: m.item });
+      mirrorGameId = null; // used once
+      continue;
+    }
+    const accountGameId = await allocateAccountGame(supabase, m.gameId);
+    if (!accountGameId) {
+      unallocated.push(m);
+      continue;
+    }
+    allocations.push({ gameId: m.gameId, accountGameId, item: m.item });
+  }
+
+  if (allocations.length === 0) {
+    throw new Error(
+      `Order ${orderSn} has an orders row but no game lines, and none of its games can be ` +
+        `allocated now (${matched.length === 0 ? "no listing mapping" : "no active account"}). ` +
+        `Not shipping; the webhook NACKs so Shopee retries. Add the mapping/stock.`,
+    );
+  }
+
+  const placeholders = placeholderItemsFor(allocations, unallocated, unmatched);
+  const { error } = await insertGameLines(supabase, existing.id, allocations, placeholders);
+  if (error) {
+    if (isUniqueViolation(error)) {
+      const raced = await readOrderGames(supabase, existing.id);
+      if (raced.length > 0) {
+        return {
+          status: "already_exists",
+          orderRowId: existing.id,
+          games: raced,
+          unmatchedItems: [],
+          unallocatedGameIds: [],
+        };
+      }
+    }
+    throw new Error(
+      `Order ${orderSn} has no game lines and writing them failed: ${error.message}. ` +
+        `Not shipping; the webhook NACKs so Shopee retries.`,
+    );
+  }
+
+  const shortfall = unmatched.length > 0 || unallocated.length > 0;
+  return {
+    status: shortfall ? "partial" : "created",
+    orderRowId: existing.id,
+    games: await readOrderGames(supabase, existing.id),
+    unmatchedItems: unmatched,
+    unallocatedGameIds: unallocated.map((m) => m.gameId),
+  };
 }
 
 /**
@@ -768,25 +1022,20 @@ async function readOrderGames(
  * error response just earns another Shopee retry of an order we still
  * couldn't fulfil.
  */
-export async function fulfillOrder({
-  orderSn,
-  buyerUsername,
-  items,
-}: FulfillOrderInput): Promise<FulfillOrderResult> {
-  const supabase = await getAdminClient();
+export async function fulfillOrder(
+  { orderSn, buyerUsername, items }: FulfillOrderInput,
+  deps: FulfillOrderDeps = {},
+): Promise<FulfillOrderResult> {
+  const supabase = deps.supabase ?? (await getAdminClient());
 
   // ── 1. Idempotency check, before anything else ──────────────────────
-  // A retry must be a total no-op: no re-allocation, no mutation of the
-  // existing rows (the buyer may already be playing on those accounts).
+  // A retry must be a no-op for an order that is fully recorded: no
+  // re-allocation, no mutation of the existing lines (the buyer may already
+  // be playing on those accounts). The one exception is an AUTOMATED order
+  // with NO lines at all — see existingOrderResult().
   const existing = await findExistingOrder(supabase, orderSn);
   if (existing) {
-    return {
-      status: "already_exists",
-      orderRowId: existing.id,
-      games: await readOrderGames(supabase, existing.id),
-      unmatchedItems: [],
-      unallocatedGameIds: [],
-    };
+    return existingOrderResult(supabase, existing, orderSn, items);
   }
 
   // ── 2. Which of our games did they buy? ALL of them ─────────────────
@@ -806,16 +1055,17 @@ export async function fulfillOrder({
   // to run the waterfall, and concurrent reads of the same counts would let
   // two games in this same order pick the same account when they shouldn't.
   // Four games is four cheap indexed reads.
-  const allocations: Array<{ gameId: string; accountGameId: string; item: FulfillmentItem }> = [];
-  const unallocatedGameIds: string[] = [];
+  const allocations: Allocation[] = [];
+  const unallocated: MatchedItem[] = [];
   for (const m of matched) {
     const accountGameId = await allocateAccountGame(supabase, m.gameId);
     if (!accountGameId) {
-      unallocatedGameIds.push(m.gameId);
+      unallocated.push(m);
       continue;
     }
     allocations.push({ gameId: m.gameId, accountGameId, item: m.item });
   }
+  const unallocatedGameIds = unallocated.map((m) => m.gameId);
 
   if (allocations.length === 0) {
     return {
@@ -913,41 +1163,23 @@ export async function fulfillOrder({
 
   const orderRowId = insertedRows[0].id;
 
-  // ── 5. Insert one game line per allocated game ──────────────────────
-  // A PLAIN INSERT, not an upsert, and that is deliberate. The conflict
-  // target would be 0014's PARTIAL unique index
-  // (order_id, shopee_item_id, shopee_model_id) WHERE shopee_item_id IS NOT
-  // NULL, and PostgREST cannot express the WHERE clause of a partial index in
-  // an ON CONFLICT target — Postgres would reject it as 42P10. It is not
-  // needed anyway: we only reach this line when the step-4 upsert reported
-  // that WE created the order row, so no concurrent caller is writing these.
-  // The partial index remains as a database-level backstop.
+  // ── 5. Insert the game lines (see insertGameLines) ──────────────────
+  // We only reach this when the step-4 upsert reported that WE created the
+  // order row, so normally no one else is writing these. The exception is a
+  // concurrent push that saw this row before our lines landed and is
+  // repairing it (existingOrderResult) — the partial unique index makes one
+  // of the two inserts fail with 23505, handled below.
   //
-  // supplier_site / supplier_order_id are left null: the automated path has
-  // no per-game supplier mapping to record, so each game falls back to its
-  // account's own default, exactly as before (see 0012's resolution order).
-  //
-  // Pricing (0016) rides on the same rows. If those columns do not exist yet,
-  // retry ONCE without them rather than lose the game lines — an order with no
-  // game lines answers "order not found". See lib/order-pricing.ts.
-  const insertGameLines = (withPricing: boolean) =>
-    supabase.from("order_games").insert(
-      allocations.map((a, index) => ({
-        order_id: orderRowId,
-        account_game_id: a.accountGameId,
-        shopee_item_id: a.item.itemId,
-        shopee_model_id: a.item.modelId,
-        position: index,
-        ...(withPricing ? orderGamePricingColumns(a.item) : {}),
-      })),
-    );
-
-  let { error: gamesError } = await insertGameLines(true);
-  if (gamesError && isMissingPricingColumns(gamesError)) {
-    warnPricingLegacyMode("fulfillOrder");
-    ({ error: gamesError } = await insertGameLines(false));
-  }
-
+  // PLACEHOLDER LINES (finding 2026-12-08). Every item the buyer paid for
+  // that could NOT be served — unmapped, or no active account — is written
+  // as a line with account_game_id NULL. Before, those left no trace once
+  // this request ended, so later pushes, the receipt nudge, the follow-up
+  // and the chat AI all saw only the served lines and treated a short order
+  // as complete. A null-account line is never delivered (deliverGameOnce
+  // refuses it), is dropped by the buyer lookup, and holds the order back
+  // as "not delivered" (lib/order-delivery.ts) until a human fills it.
+  const placeholders = placeholderItemsFor(allocations, unallocated, unmatched);
+  const { error: gamesError } = await insertGameLines(supabase, orderRowId, allocations, placeholders);
   if (gamesError) {
     // PRE-0014 FALLBACK. The orders row was written with the legacy mirror
     // pointing at the first game, which IS the complete pre-0014 behaviour,
@@ -977,12 +1209,26 @@ export async function fulfillOrder({
         unallocatedGameIds: [...unallocatedGameIds, ...dropped.map((d) => d.gameId)],
       };
     }
-    // The order row exists but has no game lines, so the buyer's lookup
-    // would answer "order not found" — the worst outcome available here.
-    // Throw so the webhook NACKs and Shopee retries: the retry re-reads the
-    // order in step 1, finds it, and readOrderGames() returns empty, which
-    // surfaces as an undelivered order in reconciliation rather than a
-    // silent success.
+    // A concurrent push repairing this same order (existingOrderResult)
+    // wrote the lines first; the partial unique index rejected ours. The
+    // order is complete — report it like any other retry.
+    if (isUniqueViolation(gamesError)) {
+      const raced = await readOrderGames(supabase, orderRowId);
+      if (raced.length > 0) {
+        return {
+          status: "already_exists",
+          orderRowId,
+          games: raced,
+          unmatchedItems: [],
+          unallocatedGameIds: [],
+        };
+      }
+    }
+    // The order row exists but has no game lines. Throw so the webhook
+    // NACKs and Shopee retries. The retry finds the order in step 1 and,
+    // because it is automated and has no lines, existingOrderResult()
+    // re-runs mapping + allocation and writes them — it does NOT ship an
+    // empty order any more (finding 2026-12-08).
     throw new Error(
       `Order ${orderSn} was created but its game lines failed to insert: ` +
         `${gamesError.message}. If this is 42P01, migration 0014 ` +
@@ -1264,6 +1510,13 @@ export function buildReceiptNudgeMessage({ orderSn }: ReceiptNudgeMessageInput):
  * This also keeps the nudge once-per-order on multi-game orders. A later push
  * that finishes a failed send delivers fewer than the whole order, so it
  * nudges nothing. That costs a nudge on those orders, never a false claim.
+ *
+ * `gameCount` must be ALL of the order's lines, placeholders included. Since
+ * 2026-12-08 a short order stores its unserved items as placeholder lines,
+ * so a later push (status `already_exists`) that delivers the only allocated
+ * game still sees justDelivered < gameCount. Before that, the shortfall was
+ * not stored, and that push sent "everything has been sent" to a buyer who
+ * was still missing a game.
  */
 export function shouldSendReceiptNudge({
   status,

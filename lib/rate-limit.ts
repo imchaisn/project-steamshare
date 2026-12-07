@@ -55,6 +55,8 @@ import {
   FAILED_ATTEMPT_WEIGHT,
   ORDER_KEY_MAX_LENGTH,
   HEAVY_OUTCOMES,
+  PENDING_OUTCOME,
+  isOverLimit,
   orderLimitForGameCount,
   type LookupOutcome,
   type RateLimitScope,
@@ -264,16 +266,22 @@ function bucketsFor({ ip, orderId }: RateLimitKeys): BucketSpec[] {
 // ── Public API ────────────────────────────────────────────────
 
 /**
- * Decide whether this attempt is allowed, based on history only — the
- * current attempt is recorded afterwards by `recordLookupAttempt()`, once
- * its outcome is known. A bucket blocks once its weighted score reaches
- * its limit, so exactly `limit` successful attempts fit in a window.
+ * Decide whether this attempt is allowed. Normal path: the caller reserved
+ * this request's row first (reserveLookupAttempt) and passes
+ * `selfReserved: true`, so concurrent requests see each other; the outcome
+ * is filled in afterwards by `recordLookupAttempt({ reservedId })`. Without
+ * a reservation the score is history only, as before. Either way exactly
+ * `limit` successful attempts fit in a window.
  *
  * Never throws. Fails open.
  */
 export async function checkRateLimit(
   keys: RateLimitKeys,
+  options: { selfReserved?: boolean } = {},
 ): Promise<RateLimitResult> {
+  // selfReserved: the caller already wrote this request's row with
+  // reserveLookupAttempt(), so every score below includes it once.
+  const selfIncluded = options.selfReserved === true;
   try {
     const buckets = bucketsFor(keys);
     const scores = await Promise.all(
@@ -282,7 +290,7 @@ export async function checkRateLimit(
 
     for (let i = 0; i < buckets.length; i++) {
       const bucket = buckets[i];
-      if (scores[i].score < bucket.limit) continue;
+      if (!isOverLimit(scores[i].score, bucket.limit, selfIncluded)) continue;
 
       // ── The multi-game reprieve ──────────────────────────────────────────
       // The base per-order limit was sized for a one-game order. An order
@@ -300,7 +308,10 @@ export async function checkRateLimit(
       // cannot be used to inflate one's own limit.
       if (bucket.scope === "order") {
         const gameCount = await countOrderGames(keys.orderId);
-        if (gameCount > 1 && scores[i].score < orderLimitForGameCount(gameCount)) {
+        if (
+          gameCount > 1 &&
+          !isOverLimit(scores[i].score, orderLimitForGameCount(gameCount), selfIncluded)
+        ) {
           continue;
         }
       }
@@ -331,10 +342,20 @@ export async function checkRateLimit(
  * Never throws — a failed write must not break the response.
  */
 export async function recordLookupAttempt(
-  keys: RateLimitKeys & { outcome: LookupOutcome },
+  keys: RateLimitKeys & { outcome: LookupOutcome; reservedId?: string | null },
 ): Promise<void> {
   try {
     const supabase = createAdminClient();
+    if (keys.reservedId) {
+      // Settle the row reserved before the check. If this update fails the
+      // row stays "pending" and still counts at the light weight.
+      const { error } = await supabase
+        .from("lookup_attempts")
+        .update({ outcome: keys.outcome })
+        .eq("id", keys.reservedId);
+      if (error) throw error;
+      return;
+    }
     const { error } = await supabase.from("lookup_attempts").insert({
       ip: keys.ip,
       order_id: normalizeOrderKey(keys.orderId),
@@ -343,6 +364,40 @@ export async function recordLookupAttempt(
     if (error) throw error;
   } catch (err) {
     console.error("[rate-limit] failed to record attempt:", err);
+  }
+}
+
+/**
+ * Reserve this request's lookup_attempts row BEFORE checkRateLimit(), so
+ * concurrent requests count each other.
+ *
+ * WHY (finding 2026-12-08): the attempt used to be written only in the
+ * route's finish(), after the order — and possibly a 20 s supplier fetch —
+ * had resolved. Every request that started before the first one finished
+ * saw the same old score, so a burst of 200 parallel requests for one order
+ * all passed a limit of 20. Insert-then-count closes that: request k reads
+ * the k-1 rows already reserved ahead of it.
+ *
+ * Returns the row id, or null if the insert failed — then the caller falls
+ * back to the old check-then-record path (still fails open, as before).
+ */
+export async function reserveLookupAttempt(keys: RateLimitKeys): Promise<string | null> {
+  try {
+    const supabase = createAdminClient();
+    const { data, error } = await supabase
+      .from("lookup_attempts")
+      .insert({
+        ip: keys.ip,
+        order_id: normalizeOrderKey(keys.orderId),
+        outcome: PENDING_OUTCOME,
+      })
+      .select("id")
+      .single();
+    if (error) throw error;
+    return (data as { id: string } | null)?.id ?? null;
+  } catch (err) {
+    console.error("[rate-limit] could not reserve the attempt row; checking without it:", err);
+    return null;
   }
 }
 
