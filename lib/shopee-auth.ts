@@ -279,15 +279,18 @@ export async function getValidAccessToken(shopId?: number): Promise<string> {
       return Boolean(data && data.length > 0);
     },
     // Undo only our own claim: a save (new token) or another caller's claim
-    // has moved updated_at off claimAt and is left alone.
+    // has moved updated_at off claimAt and is left alone. Returns whether a
+    // row matched, so the log can tell "released" from "nothing to release".
     release: async (id, claimAt, restoreTo) => {
       const supabase = createAdminClient();
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("shopee_auth")
         .update({ updated_at: restoreTo })
         .eq("shop_id", id)
-        .eq("updated_at", claimAt);
+        .eq("updated_at", claimAt)
+        .select("shop_id");
       if (error) throw new Error(`Failed to release the Shopee token refresh claim: ${error.message}`);
+      return Boolean(data && data.length > 0);
     },
     refresh: refreshShopToken,
     save: saveShopToken,

@@ -1135,15 +1135,25 @@ export async function POST(request: Request) {
   const signatureValid = Boolean(pushPartnerKey) && authHeader === expectedSig;
 
   let payload: {
-    data?: { ordersn?: string; status?: string };
-    shop_id?: number;
-    code?: number;
+    data?: { ordersn?: unknown; status?: unknown } | null;
+    shop_id?: unknown;
+    code?: unknown;
   } = {};
   try {
-    payload = JSON.parse(rawBody);
+    const parsed: unknown = JSON.parse(rawBody);
+    // finding 2026-12-08: only a plain object is a payload. A body of `null`,
+    // a number or an array used to reach the ordersn read and throw, turning
+    // an unsigned request into an unhandled 500.
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as typeof payload;
+    }
   } catch {
     // Log the unparseable body as-is below; don't throw before we've logged it.
   }
+  // The trimmed ordersn, or undefined when it is missing or not a string (a
+  // numeric ordersn used to throw on `.trim`). Read once, used everywhere.
+  const data = payload.data && typeof payload.data === "object" ? payload.data : undefined;
+  const pushedOrderSn = typeof data?.ordersn === "string" ? data.ordersn.trim() : undefined;
 
   const supabase = createAdminClient();
   // Signed pushes are stored whole; unsigned or oversized requests store only
@@ -1159,7 +1169,7 @@ export async function POST(request: Request) {
     // rather than swallowed the way it was before.
     console.error(
       `[shopee-webhook] failed to write shopee_push_log for ordersn=` +
-        `${payload.data?.ordersn ?? "unknown"}: ${logError.message}`,
+        `${pushedOrderSn || "unknown"}: ${logError.message}`,
     );
   }
 
@@ -1204,7 +1214,7 @@ export async function POST(request: Request) {
      *     lookups on 2026-09-03 — the order would be dropped with nothing
      *     anywhere reporting a problem.
      */
-    const orderSnOnUnverified = payload.data?.ordersn?.trim();
+    const orderSnOnUnverified = pushedOrderSn;
 
     if (!orderSnOnUnverified) {
       console.info(
@@ -1227,14 +1237,14 @@ export async function POST(request: Request) {
 
   if (!autoFulfillEnabled()) {
     console.info(
-      `[shopee-webhook] push for ordersn=${payload.data?.ordersn ?? "none"} logged; ` +
+      `[shopee-webhook] push for ordersn=${pushedOrderSn || "none"} logged; ` +
         `auto-fulfilment is DISABLED (set SHOPEE_AUTO_FULFILL=true only after migrations ` +
         `0005 and 0008 are applied).`,
     );
     return new NextResponse(null, { status: 200 });
   }
 
-  const orderSn = payload.data?.ordersn?.trim();
+  const orderSn = pushedOrderSn;
   if (!orderSn) {
     // Not every push is about an order (`code` distinguishes push types; the
     // 0006 migration records 3 = Order Status Update). We gate on the

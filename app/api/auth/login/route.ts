@@ -102,7 +102,8 @@ export async function POST(request: Request) {
   });
   // Marks this browser as the owner's (own login:kd bucket, see above).
   // Grants no access by itself; sent back only to /api/auth/*. proxy.ts
-  // re-issues it on admin page views, and logout clears it (lib/auth.ts).
+  // re-issues it on admin page views, and POST /api/auth/logout clears it
+  // (no UI calls that route yet — see lib/auth.ts).
   response.cookies.set(
     KNOWN_DEVICE_COOKIE,
     await signKnownDevice(authSecret),

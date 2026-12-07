@@ -630,8 +630,19 @@ async function shopeeSend(toId: string, text: string): Promise<{ ok: boolean; de
       }),
       signal: controller.signal,
     });
-    const json = (await res.json()) as { error?: string; message?: string };
+    // finding 2026-12-08: a non-2xx answer is never "sent", even when its body
+    // carries no `error` field. A 5xx may have been applied before failing on
+    // the way back, so it is reported as delivery unknown (same wording as
+    // lib/shopee-chat.ts); the next run's loop guard re-reads the thread, so
+    // nothing is resent blindly.
+    if (res.status >= 500) {
+      return { ok: false, detail: `HTTP ${res.status} from send_message; delivery unknown, not retried` };
+    }
+    const json = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
     if (json.error) return { ok: false, detail: `${json.error} — ${json.message ?? ""}`.trim() };
+    if (!res.ok) {
+      return { ok: false, detail: `HTTP ${res.status} from send_message${json.message ? ` — ${json.message}` : ""}` };
+    }
     return { ok: true, detail: "sent" };
   } catch (e) {
     return { ok: false, detail: `send failed: ${String(e)}` };

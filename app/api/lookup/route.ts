@@ -453,7 +453,16 @@ export async function POST(request: Request) {
   // Decrypted again here (also decrypted above for phase "credentials")
   // rather than threaded between calls, since the two phases are separate
   // requests — keeping each phase self-contained is worth one extra decrypt.
-  const password = await decrypt(game.account.password_enc);
+  //
+  // finding 2026-12-08: the stored row's password belongs to the STORED
+  // username. When the caller pinned a different username (a pooled
+  // supplier order's live member, or any string a caller sends), pairing it
+  // with this password would echo a username and password that do not
+  // belong together, so the password is left out. The credentials phase is
+  // where a pinned account's own password comes from; app/page.tsx does not
+  // read the code-phase password.
+  const pinnedDiffers = Boolean(pinnedUsername) && pinnedUsername !== game.account.username;
+  const password = pinnedDiffers ? undefined : await decrypt(game.account.password_enc);
 
   await supabase.from("code_access_log").insert({
     order_id: verification.orderId,
@@ -468,6 +477,8 @@ export async function POST(request: Request) {
       gameId: game.orderGameId,
       title: game.gameTitle,
       // The pinned account, so what's echoed back matches the code served.
+      // `password` is omitted (undefined drops out of the JSON) when the pin
+      // differs from the stored account — see above.
       username: targetAccount.username,
       password,
       code: codeResult.code,

@@ -4,6 +4,7 @@ import {
   CLAIM_LEASE_MS,
   claimLeaseActive,
   getValidAccessTokenWith,
+  uniqueClaimAt,
   type RefreshDeps,
   type StoredTokenRow,
 } from "./shopee-token-refresh.ts";
@@ -24,7 +25,9 @@ function harness(over: Partial<RefreshDeps> & { row?: StoredTokenRow } = {}) {
     claim: async (_shop, expected) => expected === row.updatedAt,
     release: async (_shop, claimAt, restoreTo) => {
       calls.releases += 1;
-      if (row.updatedAt === claimAt) row = { ...row, updatedAt: restoreTo };
+      if (row.updatedAt !== claimAt) return false;
+      row = { ...row, updatedAt: restoreTo };
+      return true;
     },
     refresh: async () => {
       calls.refresh += 1;
@@ -329,4 +332,92 @@ test("the lease outlasts the refresh timeout plus the save retries, and a loser 
   assert.ok(REFRESH_TIMEOUT_MS >= 20_000, "a slow but completed refresh must not be thrown away");
   assert.ok(CLAIM_LEASE_MS >= REFRESH_TIMEOUT_MS + 1_250 + 5_000);
   assert.ok(LOSER_WAIT_MS >= REFRESH_TIMEOUT_MS);
+});
+
+/* ── Unique claimAt and staged release logs (review 2026-12-08, third pass) ── */
+
+test("uniqueClaimAt adds three microsecond digits that Date.parse still reads", () => {
+  const a = uniqueClaimAt(NOW, () => 0.1234);
+  const b = uniqueClaimAt(NOW, () => 0.9999);
+  const z = uniqueClaimAt(NOW, () => 0);
+  assert.match(a, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+  assert.equal(a.slice(-4), "123Z");
+  assert.equal(b.slice(-4), "999Z");
+  assert.equal(z.slice(-4), "000Z");
+  assert.notEqual(a, b, "two callers in one millisecond write different claims");
+  assert.equal(Date.parse(a), NOW);
+  assert.equal(claimLeaseActive(a, NOW), true);
+});
+
+test("a loser in the same millisecond whose claim throws does not release the winner's lease", async () => {
+  // C and A both read the same expired row in the same millisecond. C claims
+  // and its refresh is in flight; A's claim matched nothing but its request
+  // threw on the way back, so A runs its release. A's release must not match
+  // C's claim, or a third caller would refresh with the same single-use token.
+  const old = new Date(NOW - 3600_000).toISOString();
+  const h = harness({ row: expiredRow(old) });
+  h.deps.claim = realClaim(h);
+  let releaseC: () => void = () => {};
+  const cGate = new Promise<void>((r) => (releaseC = r));
+  const realRefresh = h.deps.refresh;
+  h.deps.refresh = async (...args) => {
+    await cGate;
+    return realRefresh(...args);
+  };
+
+  const snapshot = h.getRow(); // what A read, before C claimed
+  const realRandom = Math.random;
+  const draws = [0.111, 0.222]; // C draws first, then A: different digits
+  Math.random = () => draws.shift() ?? 0.5;
+  try {
+    const c = getValidAccessTokenWith(h.deps);
+    await new Promise((r) => setImmediate(r)); // C has claimed and is inside refresh
+    const cClaim = h.getRow().updatedAt;
+    assert.notEqual(cClaim, old, "C holds the lease");
+    assert.equal(Date.parse(cClaim), NOW);
+
+    const aLogs: string[] = [];
+    const aDeps: RefreshDeps = {
+      ...h.deps,
+      read: async () => snapshot,
+      claim: async () => {
+        throw new Error("socket hang up"); // matched nothing; the answer was lost
+      },
+      log: (l) => aLogs.push(l),
+    };
+    await assert.rejects(getValidAccessTokenWith(aDeps), /socket hang up/);
+    assert.equal(h.getRow().updatedAt, cClaim, "C's lease survives A's release");
+    assert.ok(aLogs.some((l) => l.includes("nothing to release")), aLogs.join("\n"));
+    assert.ok(!aLogs.some((l) => l.includes("re-authorised")), "no refresh was sent on the claim stage");
+
+    releaseC();
+    assert.equal(await c, "new-access");
+    assert.equal(h.calls.refresh, 1, "the refresh token is spent exactly once");
+  } finally {
+    Math.random = realRandom;
+  }
+});
+
+test("a failed refresh logs 'released' with the re-authorise hint; a failed claim does not", async () => {
+  const old = new Date(NOW - 3600_000).toISOString();
+  const h = harness({ row: expiredRow(old) });
+  h.deps.claim = realClaim(h);
+  h.deps.refresh = async () => {
+    throw new Error("timeout");
+  };
+  await assert.rejects(getValidAccessTokenWith(h.deps), /timeout/);
+  const refreshLog = h.calls.logs.find((l) => l.includes("lease released"));
+  assert.ok(refreshLog, h.calls.logs.join("\n"));
+  assert.match(refreshLog, /re-authorised/);
+
+  const h2 = harness({ row: expiredRow(old) });
+  h2.deps.claim = async (_shop, _expected, claimAt) => {
+    h2.setRow({ ...h2.getRow(), updatedAt: claimAt }); // applied...
+    throw new Error("socket hang up"); // ...answer lost
+  };
+  await assert.rejects(getValidAccessTokenWith(h2.deps), /socket hang up/);
+  const claimLog = h2.calls.logs.find((l) => l.includes("lease released"));
+  assert.ok(claimLog, h2.calls.logs.join("\n"));
+  assert.match(claimLog, /before any refresh was sent/);
+  assert.doesNotMatch(claimLog, /re-authorised/);
 });

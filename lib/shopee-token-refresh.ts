@@ -57,6 +57,14 @@
  * A lease is NOT released after Shopee answered but every save failed: the
  * stored refresh token is spent then, and the recovery log line is the way
  * back.
+ *
+ * claimAt IS UNIQUE PER CALLER (review 2026-12-08, third pass). It used to be
+ * a millisecond ISO string, so two callers that read the same expired row in
+ * the same millisecond wrote the same claimAt: if the loser's claim request
+ * threw, its release (`where updated_at = claimAt`) matched the WINNER's
+ * claim and erased a live lease, inviting a second refresh with the same
+ * single-use token. Postgres timestamptz keeps microseconds, so claimAt now
+ * carries three random sub-millisecond digits (see uniqueClaimAt).
  */
 
 export interface StoredTokenRow {
@@ -77,9 +85,12 @@ export interface RefreshDeps {
   claim: (shopId: number, expectedUpdatedAt: string, claimAt: string) => Promise<boolean>;
   /**
    * Give a lease back: `set updated_at = restoreTo where updated_at =
-   * claimAt`. Best effort; may throw (the caller logs and carries on).
+   * claimAt`. Resolves true only if a row matched (our claim was there and
+   * is now undone); false when there was nothing to release (the claim never
+   * applied, or updated_at has already moved on). Best effort; may throw
+   * (the caller logs and carries on).
    */
-  release: (shopId: number, claimAt: string, restoreTo: string) => Promise<void>;
+  release: (shopId: number, claimAt: string, restoreTo: string) => Promise<boolean>;
   refresh: (
     refreshToken: string,
     shopId: number,
@@ -143,6 +154,19 @@ export function claimLeaseActive(updatedAt: string, nowMs: number): boolean {
   return age > -CLAIM_LEASE_MS && age < CLAIM_LEASE_MS;
 }
 
+/**
+ * A claim timestamp no other caller will write: the millisecond ISO time of
+ * `nowMs` plus three random microsecond digits (`...12.345678Z`). Postgres
+ * timestamptz stores microseconds, Date.parse (claimLeaseActive) accepts the
+ * extra digits, and two callers in the same millisecond collide only 1 time
+ * in 1000 instead of always. `random` is injectable for tests.
+ */
+export function uniqueClaimAt(nowMs: number, random: () => number = Math.random): string {
+  const iso = new Date(nowMs).toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ
+  const micros = String(Math.min(999, Math.floor(random() * 1000))).padStart(3, "0");
+  return `${iso.slice(0, -1)}${micros}Z`;
+}
+
 export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string> {
   return attempt(deps, 0);
 }
@@ -166,14 +190,14 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
     return waitForOtherRefresh(deps, stored, takeovers);
   }
 
-  const claimAt = new Date(deps.now()).toISOString();
+  const claimAt = uniqueClaimAt(deps.now());
   let won: boolean;
   try {
     won = await deps.claim(stored.shopId, stored.updatedAt, claimAt);
   } catch (err) {
     // The update may have applied with only the answer lost: undo exactly our
     // own claim (if it is there) so nobody waits out a lease nobody holds.
-    await releaseLease(deps, stored, claimAt, err);
+    await releaseLease(deps, stored, claimAt, err, "claim");
     throw err;
   }
   if (!won) {
@@ -197,7 +221,7 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
   } catch (err) {
     // Only a claim we actually made is ours to give back (the fail-safe path
     // above wrote nothing).
-    if (won) await releaseLease(deps, stored, claimAt, err);
+    if (won) await releaseLease(deps, stored, claimAt, err, "refresh");
     throw err;
   }
 
@@ -236,29 +260,42 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
 
 /**
  * Undo this caller's claim after the claim or the refresh threw. Logs the
- * claim timestamp either way, so the operator can match a later "invalid
- * refresh_token" (a timed-out refresh Shopee completed anyway) to it.
- * Never throws.
+ * claim timestamp either way. `stage` says what threw: only a failed REFRESH
+ * may have been completed by Shopee (a timeout it answered late), so only
+ * that stage carries the "re-authorise if later refreshes fail" hint — on the
+ * claim stage no refresh was ever sent. Never throws.
  */
 async function releaseLease(
   deps: RefreshDeps,
   stored: StoredTokenRow,
   claimAt: string,
   cause: unknown,
+  stage: "claim" | "refresh",
 ): Promise<void> {
   const why = cause instanceof Error ? cause.message : String(cause);
+  const what =
+    stage === "claim"
+      ? `token refresh claim at ${claimAt} failed before any refresh was sent (${why})`
+      : `token refresh claimed at ${claimAt} failed (${why})`;
+  const hint =
+    stage === "refresh"
+      ? ` If later refreshes fail with an invalid refresh_token, Shopee completed this one and ` +
+        `the shop must be re-authorised.`
+      : "";
   try {
-    await deps.release(stored.shopId, claimAt, stored.updatedAt);
+    const released = await deps.release(stored.shopId, claimAt, stored.updatedAt);
     deps.log(
-      `[shopee-auth] token refresh claimed at ${claimAt} failed (${why}); lease released so the ` +
-        `next caller can retry. If later refreshes fail with an invalid refresh_token, Shopee ` +
-        `completed this one and the shop must be re-authorised.`,
+      released
+        ? `[shopee-auth] ${what}; lease released so the next caller can retry.${hint}`
+        : `[shopee-auth] ${what}; nothing to release (the claim was not applied, or updated_at ` +
+            `has already moved on). If it was applied later, other callers wait until it lapses ` +
+            `(${CLAIM_LEASE_MS} ms).${hint}`,
     );
   } catch (err) {
     deps.log(
-      `[shopee-auth] token refresh claimed at ${claimAt} failed (${why}) and the lease could not ` +
-        `be released (${err instanceof Error ? err.message : String(err)}); other callers wait ` +
-        `until it lapses (${CLAIM_LEASE_MS} ms).`,
+      `[shopee-auth] ${what} and the lease could not be released ` +
+        `(${err instanceof Error ? err.message : String(err)}); other callers wait until it ` +
+        `lapses (${CLAIM_LEASE_MS} ms).${hint}`,
     );
   }
 }
