@@ -12,12 +12,27 @@
  * (from supplier_code_log) refuses; (2) otherwise a claim row is written to
  * lookup_attempts under `ip = "refresh:<site>:<order>"` (never a real IP, so
  * it never touches a buyer's rate-limit bucket) and the EARLIEST claim inside
- * the cooldown wins. Concurrent requests all see each other's rows, so only
- * one is honoured per window; the losers delete their rows.
+ * the cooldown wins; the losers delete their rows.
+ *
+ * WHY THE CLAIM ROW HAS A DETERMINISTIC ID (review 2026-12-08). "Earliest
+ * visible claim wins" alone is not atomic in Postgres: created_at is the
+ * statement START time but a row is visible only after COMMIT, so request A
+ * (earlier created_at, slower commit) and request B (later, faster) can each
+ * see itself as earliest and both be honoured, spending two redemptions on
+ * one double-click. So the claim row's primary key is derived from (bucket,
+ * REFRESH_COOLDOWN_MS slot): a second claim in the same slot hits the PK and
+ * gets 23505, which Postgres decides atomically. The earliest-claim read
+ * still runs, to catch a claim from the PREVIOUS slot inside the sliding
+ * window.
+ *
+ * REMAINING RACE (needs a migration, owner action): two claims that straddle
+ * a slot boundary AND commit out of order can still both be honoured. A
+ * pg_advisory_xact_lock RPC or a unique (bucket, slot) index would close it.
  *
  * Fails OPEN (honours the refresh) on any database error, which is exactly
  * the behaviour before the cooldown existed.
  */
+import { createHash } from "node:crypto";
 import { REFRESH_COOLDOWN_MS, refreshRetryAfterSeconds } from "./lookup-input.ts";
 
 export const REFRESH_BUCKET_PREFIX = "refresh:";
@@ -28,6 +43,21 @@ export function refreshBucketFor(site: string, supplierOrderId: string): string 
     .trim()
     .toLowerCase()
     .slice(0, 64)}`;
+}
+
+/**
+ * The claim row's primary key for this bucket and cooldown slot: a UUID
+ * derived from sha256(bucket, slot), so every claim in one slot collides on
+ * lookup_attempts' primary key. Version/variant bits set so it is a
+ * well-formed (name-based) UUID.
+ */
+export function refreshClaimIdFor(bucket: string, nowMs: number): string {
+  const slot = Math.floor(nowMs / REFRESH_COOLDOWN_MS);
+  const h = createHash("sha256").update(`${bucket}|${slot}`).digest("hex").slice(0, 32).split("");
+  h[12] = "5";
+  h[16] = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  const x = h.join("");
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20, 32)}`;
 }
 
 export type RefreshDecision =
@@ -64,9 +94,21 @@ export async function claimForcedRefresh(
     const bucket = refreshBucketFor(target.site, target.supplierOrderId);
     const { data: mine, error: insertError } = await db
       .from("lookup_attempts")
-      .insert({ ip: bucket, order_id: null, outcome: REFRESH_CLAIM_OUTCOME })
+      .insert({
+        id: refreshClaimIdFor(bucket, nowMs),
+        ip: bucket,
+        order_id: null,
+        outcome: REFRESH_CLAIM_OUTCOME,
+      })
       .select("id");
-    if (insertError) throw insertError;
+    if (insertError) {
+      if ((insertError as { code?: string }).code === "23505") {
+        // Someone already claimed this slot (decided atomically by the PK).
+        const slotStartMs = Math.floor(nowMs / REFRESH_COOLDOWN_MS) * REFRESH_COOLDOWN_MS;
+        return { honour: false, retryAfterSeconds: refreshRetryAfterSeconds(slotStartMs, nowMs) };
+      }
+      throw insertError;
+    }
     const myId = (mine as Array<{ id: string }> | null)?.[0]?.id;
     if (!myId) return { honour: true };
 

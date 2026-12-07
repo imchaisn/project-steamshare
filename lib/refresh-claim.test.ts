@@ -57,3 +57,26 @@ test("a database error honours the refresh (the behaviour before the gate)", asy
 test("claim rows never look like a real IP bucket", () => {
   assert.match(refreshBucketFor("cyberspace", " ABC "), /^refresh:cyberspace:abc$/);
 });
+
+test("out-of-order commit: a claim with an EARLIER created_at that becomes visible late is still refused", async () => {
+  // Postgres sets created_at at statement start but shows the row only at
+  // commit, so a slower request can land a row that sorts BEFORE a claim
+  // that was already honoured. "Earliest visible wins" alone would honour it
+  // too (two redemptions); the per-slot primary key refuses it atomically.
+  const slotStart = Math.floor(Date.now() / REFRESH_COOLDOWN_MS) * REFRESH_COOLDOWN_MS;
+  const now = slotStart + 5_000;
+  let late = false;
+  const db = new FakeSupabase({
+    failWhen: ({ table, op, rows }) => {
+      if (late && table === "lookup_attempts" && op === "insert" && rows?.[0]) {
+        rows[0].created_at = new Date(now - 10_000).toISOString();
+      }
+      return null;
+    },
+  });
+  const b = await claimForcedRefresh(db, TARGET, now);
+  assert.equal(b.honour, true);
+  late = true;
+  const a = await claimForcedRefresh(db, TARGET, now - 1);
+  assert.equal(a.honour, false, "the late, earlier-stamped claim must not also be honoured");
+});

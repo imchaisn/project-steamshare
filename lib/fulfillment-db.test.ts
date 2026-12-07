@@ -75,7 +75,8 @@ test("a retry that finds an automated order with NO game lines writes them, inst
       account_game_id: "ag-a",
       verified: true,
       source: AUTOMATED_ORDER_SOURCE,
-      created_at: "2026-12-07T00:00:00Z",
+      created_at: new Date().toISOString(),
+      shipped_at: null,
     },
   ]);
 
@@ -109,11 +110,90 @@ test("if the missing lines still cannot be written, it THROWS so the webhook NAC
       table === "order_games" && op === "insert" ? { code: "08006", message: "connection failure" } : null,
   });
   db.seed("orders", [
-    { id: "o-1", shopee_order_id: ORDER_SN, account_game_id: "ag-a", verified: true, source: AUTOMATED_ORDER_SOURCE },
+    {
+      id: "o-1",
+      shopee_order_id: ORDER_SN,
+      account_game_id: "ag-a",
+      verified: true,
+      source: AUTOMATED_ORDER_SOURCE,
+      created_at: new Date().toISOString(),
+    },
   ]);
   await assert.rejects(
     fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db)),
   );
+});
+
+function zeroLineOrder(db: FakeSupabase, extra: Record<string, unknown> = {}) {
+  db.seed("orders", [
+    {
+      id: "o-1",
+      shopee_order_id: ORDER_SN,
+      account_game_id: "ag-a",
+      verified: true,
+      source: AUTOMATED_ORDER_SOURCE,
+      created_at: new Date().toISOString(),
+      shipped_at: null,
+      ...extra,
+    },
+  ]);
+}
+
+test("an already-SHIPPED zero-line order is not repaired (ops may have served it by hand)", async () => {
+  const db = fleet();
+  zeroLineOrder(db, { shipped_at: new Date().toISOString() });
+  const r = await fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db));
+  assert.equal(r.status, "already_exists");
+  assert.equal(r.games.length, 0);
+  assert.equal(db.rows("order_games").length, 0, "no second set of credentials allocated");
+});
+
+test("a zero-line order older than the Shopee retry window is not repaired", async () => {
+  const db = fleet();
+  zeroLineOrder(db, { created_at: new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString() });
+  const r = await fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db));
+  assert.equal(r.status, "already_exists");
+  assert.equal(db.rows("order_games").length, 0);
+});
+
+test("the repair keeps the mirror as line 1 even if its game left the mapping after payment", async () => {
+  const db = fleet();
+  db.tables.shopee_listings = db.rows("shopee_listings").filter((l) => l.game_id !== "g-a");
+  zeroLineOrder(db);
+  const r = await fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db));
+  assert.equal(r.status, "created");
+  const line1 = db.rows("order_games").find((l) => l.shopee_item_id === 1);
+  assert.equal(line1?.account_game_id, "ag-a");
+  assert.equal(db.rows("order_games").filter((l) => l.account_game_id === null).length, 0);
+});
+
+test("if nothing can be allocated on repair, it falls back to master (ACK + ship), not a NACK loop", async () => {
+  const db = fleet();
+  db.tables.shopee_listings = [];
+  db.tables.steam_accounts = db.rows("steam_accounts").map((a) => ({ ...a, status: "recovering" }));
+  zeroLineOrder(db);
+  const r = await fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db));
+  assert.equal(r.status, "already_exists");
+  assert.equal(r.games.length, 0);
+  assert.equal(db.rows("order_games").length, 0);
+});
+
+test("a push that loses the orders race while the winner's lines are not yet written NACKs instead of shipping empty", async () => {
+  let first = true;
+  const db: FakeSupabase = fleet({
+    failWhen: ({ table, op }) => {
+      if (table !== "orders" || op !== "upsert" || !first) return null;
+      first = false;
+      // The concurrent winner's orders row lands; its lines have not yet.
+      zeroLineOrder(db);
+      return null;
+    },
+  });
+  await assert.rejects(
+    fulfillOrder({ orderSn: ORDER_SN, buyerUsername: null, items: ITEMS_ABC }, deps(db)),
+    /concurrent push/,
+  );
+  assert.equal(db.rows("order_games").length, 0);
 });
 
 test("losing the line-insert race to a concurrent push is a success, not a NACK", async () => {

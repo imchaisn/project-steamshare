@@ -464,6 +464,23 @@ test("per-IP limit: failures count heavy and close the IP bucket", async () => {
   assert.equal(other.status, 200);
 });
 
+test("per-IP limit: a PARALLEL burst of unknown order ids gets no more than the sequential failure budget", async () => {
+  // Every request reserves its row as "pending" before the check; the
+  // per-IP bucket must score those at the failure weight, or a burst sees
+  // only light rows and ~3x the documented budget gets through.
+  const burst = 150;
+  const results = await Promise.all(
+    Array.from({ length: burst }, (_, i) =>
+      call({ orderId: `NOSUCHORDER${String(i).padStart(4, "0")}`, phase: "credentials" }),
+    ),
+  );
+  const passed = results.filter((r) => r.status !== 429).length;
+  assert.ok(
+    passed <= Math.ceil(MAX_WEIGHTED_ATTEMPTS_PER_IP / FAILED_ATTEMPT_WEIGHT),
+    `${passed} of ${burst} parallel lookups got past the per-IP limiter`,
+  );
+});
+
 test("x-api-secret bypasses the limiter and leaves no counters; a wrong secret does not", async () => {
   await seedOrder("TESTORDER0012", [{ title: "G", username: "test_acct_12", password: "p12" }]);
   seedAttempts(MAX_WEIGHTED_ATTEMPTS_PER_ORDER * 5, { order_id: "testorder0012", outcome: "failure" });

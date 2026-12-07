@@ -99,11 +99,9 @@ export async function verifySession(
  *     (shouldRefreshKnownDevice), so an owner who uses /admin keeps it, and
  *     an owner whose session predates the marker gets one on his next visit
  *     without having to log in.
- *   - POST /api/auth/logout clears it (app/api/auth/logout). NOTE: no page
- *     calls that route yet — /admin has no Log out control — so today the
- *     owner can only end a session (and drop this marker) on a shared PC by
- *     sending that POST from devtools, or by clearing the site's cookies.
- *     Until a button ships, logout is not a usable shared-PC protection.
+ *   - POST /api/auth/logout clears it (app/api/auth/logout). The /admin
+ *     header's Log out button sends that POST, so logging out on a shared PC
+ *     drops both the session and this marker.
  *   - Revocable on its own: the HMAC also covers KNOWN_DEVICE_GENERATION (an
  *     optional env value, default empty). Changing it invalidates every
  *     marker without rotating AUTH_SECRET, which would also end every session.

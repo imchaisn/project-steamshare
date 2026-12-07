@@ -63,6 +63,8 @@ export class FakeSupabase {
   }
 
   violatesUnique(table: string, candidate: Row, existing: Row[]): boolean {
+    // Every table's `id` is its primary key.
+    if (candidate.id !== undefined && existing.some((r) => r.id === candidate.id)) return true;
     for (const key of this.options.unique?.[table] ?? []) {
       if (key.where && !key.where(candidate)) continue;
       const clash = existing.some(

@@ -938,6 +938,50 @@ test("two copies of the same push in flight at once produce one row, one line se
   assert.equal(net.ships.length, 1);
 });
 
+test("a push that loses the orders race before the winner's lines land NACKs: no empty ship, no zero-lines alarm", async () => {
+  // Without 0016 the winner's line insert takes two round trips (PGRST204,
+  // then the retry without pricing), so a losing copy can read the order
+  // row while it still has no lines. Made deterministic here: the moment
+  // this push upserts, the concurrent winner's row (no lines yet) appears.
+  const sn = "TESTSN0000067";
+  paidOrder(sn, [1, 2]);
+  let raced = false;
+  db.options.failWhen = ({ table, op }) => {
+    if (table === "orders" && op === "upsert" && !raced) {
+      raced = true;
+      db.seed("orders", [
+        {
+          id: "o-winner",
+          shopee_order_id: sn,
+          account_game_id: "ag-a",
+          verified: true,
+          source: "shopee_push",
+          created_at: new Date().toISOString(),
+          shipped_at: null,
+        },
+      ]);
+    }
+    return null;
+  };
+  const body = pushBody(sn);
+
+  const loser = await push(body);
+  assert.equal(loser.status, 500, "NACK so Shopee retries this copy");
+  assert.equal(net.ships.length, 0, "never ships an order with nothing delivered");
+  assert.equal(net.sends.length, 0);
+  assert.ok(!logLines.some((l) => l.includes("NO game lines")), "no false zero-lines ACTION REQUIRED");
+
+  // The winner's lines land.
+  db.seed("order_games", [
+    { order_id: "o-winner", account_game_id: "ag-a", shopee_item_id: 1, shopee_model_id: 0, position: 0, delivered_at: null },
+    { order_id: "o-winner", account_game_id: "ag-b", shopee_item_id: 2, shopee_model_id: 0, position: 1, delivered_at: null },
+  ]);
+  // Shopee's retry of the NACKed copy delivers each game once and ships once.
+  assert.equal((await push(body)).status, 200);
+  assert.equal(net.ships.length, 1);
+  assert.equal(net.sends.length, 2);
+});
+
 test("SHOPEE_AUTO_SHIP off: delivered but ship_order never called", async () => {
   process.env.SHOPEE_AUTO_SHIP = "false";
   const sn = "TESTSN0000065";

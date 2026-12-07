@@ -57,6 +57,7 @@ import {
   HEAVY_OUTCOMES,
   PENDING_OUTCOME,
   isOverLimit,
+  pendingWeightFor,
   orderLimitForGameCount,
   type LookupOutcome,
   type RateLimitScope,
@@ -137,9 +138,14 @@ async function scoreBucket(
       .eq(column, key)
       .gte("created_at", cutoff);
 
+  // Per-IP: unsettled rows score heavy too (see pendingWeightFor).
+  const heavyOutcomes: string[] =
+    pendingWeightFor(column) === FAILED_ATTEMPT_WEIGHT
+      ? [...HEAVY_OUTCOMES, PENDING_OUTCOME]
+      : [...HEAVY_OUTCOMES];
   const [total, heavy] = await Promise.all([
     base(),
-    base().in("outcome", [...HEAVY_OUTCOMES]),
+    base().in("outcome", heavyOutcomes),
   ]);
 
   if (total.error) throw total.error;
@@ -290,7 +296,8 @@ export async function checkRateLimit(
 
     for (let i = 0; i < buckets.length; i++) {
       const bucket = buckets[i];
-      if (!isOverLimit(scores[i].score, bucket.limit, selfIncluded)) continue;
+      const selfWeight = pendingWeightFor(bucket.column);
+      if (!isOverLimit(scores[i].score, bucket.limit, selfIncluded, selfWeight)) continue;
 
       // ── The multi-game reprieve ──────────────────────────────────────────
       // The base per-order limit was sized for a one-game order. An order
@@ -310,7 +317,7 @@ export async function checkRateLimit(
         const gameCount = await countOrderGames(keys.orderId);
         if (
           gameCount > 1 &&
-          !isOverLimit(scores[i].score, orderLimitForGameCount(gameCount), selfIncluded)
+          !isOverLimit(scores[i].score, orderLimitForGameCount(gameCount), selfIncluded, selfWeight)
         ) {
           continue;
         }
@@ -348,7 +355,7 @@ export async function recordLookupAttempt(
     const supabase = createAdminClient();
     if (keys.reservedId) {
       // Settle the row reserved before the check. If this update fails the
-      // row stays "pending" and still counts at the light weight.
+      // row stays "pending" and keeps counting at its pending weight.
       const { error } = await supabase
         .from("lookup_attempts")
         .update({ outcome: keys.outcome })

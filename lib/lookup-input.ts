@@ -76,7 +76,10 @@ export function parseLookupBody(raw: unknown): ParsedLookupBody {
  * well under the cache TTL, just enough to stop a tight loop, and a refused
  * refresh is ANSWERED (429 with the seconds to wait) instead of silently
  * served from cache. It is keyed on the supplier order, not the GameShare
- * order, and claimed atomically (lib/refresh-claim.ts).
+ * order, and claimed per REFRESH_COOLDOWN_MS slot through lookup_attempts'
+ * primary key (lib/refresh-claim.ts). REMAINING RACE: two claims straddling
+ * a slot boundary that commit out of order can both be honoured; closing it
+ * needs a migration (advisory-lock RPC or a unique (bucket, slot) index).
  */
 export const REFRESH_COOLDOWN_MS = 15_000;
 

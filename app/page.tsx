@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertIcon,
   ArrowRightIcon,
@@ -56,14 +56,28 @@ type GameCard = {
 type CodeState =
   | { name: "idle" }
   | { name: "loading" }
-  | { name: "done"; code: string; codeChanged: boolean | null }
   /**
-   * retryRefresh: the error was a deferred forced refresh (HTTP 429 with
-   * refreshDeferred from /api/lookup). "Try again" must then ask for the
-   * newest code again (refresh=true); a plain retry would be served the
-   * cached code Steam already rejected (review 2026-12-08).
+   * notice + retryAt: a forced refresh was DEFERRED (HTTP 429 with
+   * refreshDeferred). The code the buyer already had stays on screen, the
+   * server's "wait N seconds" message shows under it, and the refresh button
+   * stays disabled until retryAt (epoch ms) so impatient taps do not burn the
+   * per-order lookup budget.
    */
-  | { name: "error"; message: string; retryRefresh?: boolean };
+  | {
+      name: "done";
+      code: string;
+      codeChanged: boolean | null;
+      notice?: string;
+      retryAt?: number;
+    }
+  /**
+   * retryRefresh: the failed request was a forced refresh ("Get the newest
+   * code"). "Try again" must ask for the newest code again whatever the error
+   * was (5xx, timeout, network, a limiter 429); a plain retry would be served
+   * the cached code Steam already rejected (review 2026-12-08). retryAt: as
+   * above, when the server said how long to wait.
+   */
+  | { name: "error"; message: string; retryRefresh?: boolean; retryAt?: number };
 
 /** Order-level state. Deliberately carries no credentials — those are per game. */
 type Stage =
@@ -71,6 +85,15 @@ type Stage =
   | { name: "checking" }
   | { name: "found"; games: GameCard[] }
   | { name: "error"; message: string };
+
+/**
+ * Wall-clock read for event handlers. Kept out of the component body so the
+ * React compiler lint does not mistake the deferred-refresh countdown start
+ * (set inside an async click handler) for an impure call during render.
+ */
+function currentTimeMs(): number {
+  return Date.now();
+}
 
 async function parseJson(res: Response): Promise<{ error?: string; [k: string]: unknown }> {
   // Parse defensively. A crashed route returns HTTP 500 with an EMPTY body,
@@ -107,16 +130,53 @@ function genericErrorFor(res: Response, data: { error?: string }): string {
  * different x-positions whenever the two values differed in length — which
  * they always do. The grid pins both to the same column.
  */
+/**
+ * Copy text, falling back to the legacy execCommand route when the async
+ * Clipboard API is missing or rejects (some in-app Android WebViews, e.g. a
+ * link opened from Shopee chat, reject writeText with NotAllowedError).
+ * Resolves true only when one of the two actually copied.
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to the legacy route
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function CopyButton({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyText(value)) {
+      setFailed(false);
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
-    } catch {
-      // Clipboard unavailable (e.g. non-HTTPS) — value stays visible either way.
+    } else {
+      // The value is plain, selectable text beside this button.
+      setFailed(true);
     }
   }
 
@@ -124,14 +184,19 @@ function CopyButton({ label, value }: { label: string; value: string }) {
     <button
       type="button"
       onClick={handleCopy}
-      aria-label={`Copy ${label.toLowerCase()}`}
+      aria-label={
+        failed
+          ? `Copy not available here: press and hold the ${label.toLowerCase()} to copy it`
+          : `Copy ${label.toLowerCase()}`
+      }
+      title={failed ? `Copy not available here: press and hold the ${label.toLowerCase()} to copy it` : undefined}
       className={`flex h-11 w-11 shrink-0 items-center justify-center justify-self-end rounded-xl transition-[background-color,color,transform] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] active:scale-95 ${
         copied
           ? "bg-good/15 text-good"
           : "bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink"
       }`}
     >
-      {copied ? <CheckIcon size={18} /> : <CopyIcon size={18} />}
+      {copied ? <CheckIcon size={18} /> : failed ? <AlertIcon size={18} /> : <CopyIcon size={18} />}
     </button>
   );
 }
@@ -196,6 +261,10 @@ export default function LookupPage() {
   const [stage, setStage] = useState<Stage>({ name: "idle" });
   const [codes, setCodes] = useState<Record<string, CodeState>>({});
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  /** gameId whose code could not be copied by either clipboard route. */
+  const [copyFailedFor, setCopyFailedFor] = useState<string | null>(null);
+  /** Clock for the deferred-refresh countdown; only read while one is pending. */
+  const [now, setNow] = useState(0);
 
   async function handleCheckOrder(e: React.FormEvent) {
     e.preventDefault();
@@ -248,6 +317,9 @@ export default function LookupPage() {
 
   async function handleGetCode(game: GameCard, refresh = false) {
     if (!game.username) return;
+    // The code on screen before this request, kept if a refresh is deferred.
+    const before = codes[game.gameId];
+    setCopyFailedFor((v) => (v === game.gameId ? null : v));
     setCodes((prev) => ({ ...prev, [game.gameId]: { name: "loading" } }));
     try {
       const res = await fetch("/api/lookup", {
@@ -267,12 +339,36 @@ export default function LookupPage() {
       });
       const data = await parseJson(res);
       if (!res.ok) {
+        const waitSeconds =
+          typeof data.retryAfterSeconds === "number" && data.retryAfterSeconds > 0
+            ? Math.min(data.retryAfterSeconds, 120)
+            : null;
+        const nowMs = currentTimeMs();
+        const retryAt = waitSeconds !== null ? nowMs + waitSeconds * 1000 : undefined;
+        if (retryAt !== undefined) setNow(nowMs);
+        if (data.refreshDeferred === true && before?.name === "done") {
+          // Keep the code the buyer already has; show the wait under it.
+          setCodes((prev) => ({
+            ...prev,
+            [game.gameId]: {
+              name: "done",
+              code: before.code,
+              codeChanged: before.codeChanged,
+              notice: genericErrorFor(res, data),
+              retryAt,
+            },
+          }));
+          return;
+        }
         setCodes((prev) => ({
           ...prev,
           [game.gameId]: {
             name: "error",
             message: genericErrorFor(res, data),
-            retryRefresh: refresh && data.refreshDeferred === true,
+            // Carry the request's intent, not the error type: a failed
+            // newest-code request retries as a newest-code request.
+            retryRefresh: refresh,
+            retryAt,
           },
         }));
         return;
@@ -291,18 +387,20 @@ export default function LookupPage() {
         [game.gameId]: {
           name: "error",
           message: "Could not reach GameShare. Check your connection and try again.",
+          retryRefresh: refresh,
         },
       }));
     }
   }
 
   async function handleCopyCode(gameId: string, code: string) {
-    try {
-      await navigator.clipboard.writeText(code);
+    if (await copyText(code)) {
+      setCopyFailedFor((v) => (v === gameId ? null : v));
       setCopiedCode(gameId);
       setTimeout(() => setCopiedCode((v) => (v === gameId ? null : v)), 1200);
-    } catch {
-      // ignore — code stays visible either way
+    } else {
+      // Show a plain, selectable copy of the code with a short note.
+      setCopyFailedFor(gameId);
     }
   }
 
@@ -311,6 +409,31 @@ export default function LookupPage() {
     setStage({ name: "idle" });
     setCodes({});
     setCopiedCode(null);
+    setCopyFailedFor(null);
+  }
+
+  // Ticks once a second while any game is waiting out a deferred refresh, so
+  // the disabled button can count down and then re-enable itself.
+  useEffect(() => {
+    const until = Math.max(
+      0,
+      ...Object.values(codes).map((c) =>
+        (c.name === "done" || c.name === "error") && c.retryAt ? c.retryAt : 0,
+      ),
+    );
+    if (until <= Date.now()) return;
+    const t = setInterval(() => {
+      const n = Date.now();
+      setNow(n);
+      if (n >= until) clearInterval(t);
+    }, 500);
+    return () => clearInterval(t);
+  }, [codes]);
+
+  /** Whole seconds left before this game's refresh may be retried, or 0. */
+  function waitLeft(c: CodeState): number {
+    if ((c.name !== "done" && c.name !== "error") || !c.retryAt) return 0;
+    return Math.max(0, Math.ceil((c.retryAt - now) / 1000));
   }
 
   const step = currentStep(stage, codes);
@@ -502,9 +625,12 @@ export default function LookupPage() {
                                 <button
                                   type="button"
                                   onClick={() => handleGetCode(game, code.retryRefresh === true)}
-                                  className="btn btn-primary w-full justify-between"
+                                  disabled={waitLeft(code) > 0}
+                                  className="btn btn-primary w-full justify-between disabled:opacity-60"
                                 >
-                                  <span>Try again</span>
+                                  <span>
+                                    {waitLeft(code) > 0 ? `Try again in ${waitLeft(code)}s` : "Try again"}
+                                  </span>
                                   <span className="btn-icon">
                                     <RefreshIcon size={18} />
                                   </span>
@@ -525,14 +651,14 @@ export default function LookupPage() {
                                   </span>
                                   {/*
                                     The code as ONE plain string, for screen
-                                    readers and for a manual long-press copy
-                                    when the clipboard write fails (in-app
-                                    webviews). The cells below are separate
-                                    flex items, so selecting them would paste
-                                    one character per line; they are hidden
-                                    from assistive tech and from selection.
+                                    readers. The cells below are separate flex
+                                    items, so selecting them would paste one
+                                    character per line; they are hidden from
+                                    assistive tech and from selection. When
+                                    both clipboard routes fail, a visible,
+                                    selectable copy appears under the tile.
                                   */}
-                                  <span className="sr-only select-text">{code.code}</span>
+                                  <span className="sr-only">{code.code}</span>
                                   <span
                                     key={code.code}
                                     aria-hidden="true"
@@ -572,6 +698,22 @@ export default function LookupPage() {
                                   </span>
                                 </button>
 
+                                {copyFailedFor === game.gameId && (
+                                  <p className="text-xs text-ink-dim" role="status">
+                                    Copy is not available here. Press and hold the code to copy
+                                    it, or type it:{" "}
+                                    <span className="select-all font-mono text-sm text-ink">
+                                      {code.code}
+                                    </span>
+                                  </p>
+                                )}
+
+                                {code.notice && (
+                                  <p className="text-xs text-ink-dim" role="status">
+                                    {code.notice}
+                                  </p>
+                                )}
+
                                 {/*
                                   Steam issues a NEW code only when someone attempts a
                                   login again. Until then this same value is what the
@@ -587,10 +729,13 @@ export default function LookupPage() {
                                 <button
                                   type="button"
                                   onClick={() => handleGetCode(game, true)}
-                                  className="link-quiet"
+                                  disabled={waitLeft(code) > 0}
+                                  className="link-quiet disabled:opacity-60"
                                 >
                                   <RefreshIcon size={16} />
-                                  Logged in again? Get the newest code
+                                  {waitLeft(code) > 0
+                                    ? `Get the newest code in ${waitLeft(code)}s`
+                                    : "Logged in again? Get the newest code"}
                                 </button>
                               </>
                             )}

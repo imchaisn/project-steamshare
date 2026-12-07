@@ -25,9 +25,8 @@ export async function POST(request: Request) {
   });
   // Also drop the known-device marker (review 2026-12-08): logging out on a
   // borrowed or shared PC must not leave it behind. Same path it was set on,
-  // or the browser keeps it. NOTE: nothing in the UI calls this route yet
-  // (/admin has no Log out control), so until one ships it runs only when
-  // someone sends this same-origin POST by hand (devtools fetch).
+  // or the browser keeps it. The /admin header's Log out button calls this
+  // route with a same-origin POST.
   response.cookies.set(KNOWN_DEVICE_COOKIE, "", knownDeviceCookieOptions(0));
   return response;
 }

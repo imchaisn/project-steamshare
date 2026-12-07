@@ -361,6 +361,9 @@ interface ExistingOrder {
   id: string;
   account_game_id: string | null;
   source: string | null;
+  /** 0010. Non-null once Shopee has been told the order shipped. */
+  shipped_at?: string | null;
+  created_at?: string | null;
 }
 
 async function findExistingOrder(
@@ -369,7 +372,7 @@ async function findExistingOrder(
 ): Promise<ExistingOrder | null> {
   const { data, error } = await supabase
     .from("orders")
-    .select("id, account_game_id, source")
+    .select("id, account_game_id, source, shipped_at, created_at")
     .eq("shopee_order_id", orderSn)
     .order("created_at", { ascending: true })
     .limit(2);
@@ -871,6 +874,14 @@ async function insertGameLines(
 }
 
 /**
+ * How long after the orders row was written a zero-line automated order is
+ * still treated as "died between the two writes" and repaired. Shopee retries
+ * a NACKed push at 300 s, 1800 s and 10800 s (about 3.6 h in all), so 6 h
+ * covers every retry of the first push with margin, and nothing older.
+ */
+export const ZERO_LINE_REPAIR_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+/**
  * Step 1's answer for an order that already has an `orders` row.
  *
  * Normally a pure read: `already_exists` with the recorded lines.
@@ -882,10 +893,24 @@ async function insertGameLines(
  * nothing was delivered, the order was still auto-shipped, the push was
  * ACKed, and games 2..N were never allocated at all. So for an AUTOMATED
  * order with zero lines this re-runs mapping + allocation and writes the
- * lines now. The first game keeps the account the legacy mirror already
- * points at (the buyer's lookup has been serving it in the meantime).
- * If nothing can be allocated, or the write fails, it THROWS: the webhook
- * NACKs and does not ship, and Shopee retries.
+ * lines now.
+ *
+ * ONLY for an order that was NEVER SHIPPED and was written within
+ * ZERO_LINE_REPAIR_WINDOW_MS — i.e. a Shopee retry of the push that died.
+ * An older or already-shipped zero-line order is one ops may have served by
+ * hand in chat; repairing it on a TO_CONFIRM_RECEIVE/COMPLETED push days
+ * later would allocate and auto-send a SECOND set of credentials. Those keep
+ * master's behaviour: `already_exists` with no games, and the webhook's
+ * ACTION REQUIRED log.
+ *
+ * The first line keeps the account the legacy mirror already points at
+ * whenever that account is still active — even if the game has since left
+ * the listing mapping — because the buyer's lookup has been serving it in
+ * the meantime. If NOTHING can be allocated (no usable mirror, no stock),
+ * it falls back to master's behaviour too (`already_exists`, no games: the
+ * webhook ACKs, ships, logs ACTION REQUIRED and verifyShopeeOrder serves the
+ * legacy mirror) rather than NACKing until Shopee auto-cancels the sale.
+ * Only a failed WRITE throws (NACK, Shopee retries).
  *
  * A concurrent push doing the same repair is safe: both inserts are single
  * statements on the partial unique index, so one wins and the other gets
@@ -901,14 +926,21 @@ async function existingOrderResult(
   items: FulfillmentItem[],
 ): Promise<FulfillOrderResult> {
   const games = await readOrderGames(supabase, existing.id);
-  if (games.length > 0 || existing.source !== AUTOMATED_ORDER_SOURCE) {
-    return {
-      status: "already_exists",
-      orderRowId: existing.id,
-      games,
-      unmatchedItems: [],
-      unallocatedGameIds: [],
-    };
+  const asIs: FulfillOrderResult = {
+    status: "already_exists",
+    orderRowId: existing.id,
+    games,
+    unmatchedItems: [],
+    unallocatedGameIds: [],
+  };
+  if (games.length > 0 || existing.source !== AUTOMATED_ORDER_SOURCE) return asIs;
+
+  const createdMs = existing.created_at ? Date.parse(existing.created_at) : NaN;
+  const recent = Number.isFinite(createdMs) && Date.now() - createdMs <= ZERO_LINE_REPAIR_WINDOW_MS;
+  if (existing.shipped_at || !recent) {
+    // Not the "died between the two writes" retry. Master behaviour; the
+    // webhook logs ACTION REQUIRED for the zero-line order.
+    return asIs;
   }
 
   console.error(
@@ -919,34 +951,52 @@ async function existingOrderResult(
   const { matched, unmatched } = await mapItemsToGames(supabase, items);
 
   // Which game does the legacy mirror belong to, and is its account usable?
-  let mirrorGameId: string | null = null;
+  let mirror: { gameId: string; accountGameId: string } | null = null;
   if (existing.account_game_id) {
     const { data: ag } = await supabase
       .from("account_games")
       .select("id, account_id, game_id")
       .eq("id", existing.account_game_id)
       .maybeSingle();
-    const mirror = ag as { account_id: string; game_id: string } | null;
-    if (mirror) {
+    const row = ag as { account_id: string; game_id: string } | null;
+    if (row) {
       const { data: acc } = await supabase
         .from("steam_accounts")
         .select("id, status")
-        .eq("id", mirror.account_id)
+        .eq("id", row.account_id)
         .maybeSingle();
       if ((acc as { status: string | null } | null)?.status === ELIGIBLE_ACCOUNT_STATUS) {
-        mirrorGameId = mirror.game_id;
+        mirror = { gameId: row.game_id, accountGameId: existing.account_game_id };
       }
     }
   }
 
   const allocations: Allocation[] = [];
   const unallocated: MatchedItem[] = [];
-  for (const m of matched) {
-    if (mirrorGameId !== null && m.gameId === mirrorGameId && existing.account_game_id) {
-      allocations.push({ gameId: m.gameId, accountGameId: existing.account_game_id, item: m.item });
-      mirrorGameId = null; // used once
-      continue;
+  let remainingMatched = matched;
+  let remainingUnmatched = unmatched;
+  if (mirror) {
+    // The mirror is ALWAYS the first line when its account is active. Its
+    // item is the matched item for that game; if the game has left the
+    // mapping since payment, the first item that no longer maps (the mirror
+    // was the first mapped item when the order was written), else the first.
+    const mirrorGameId = mirror.gameId;
+    const hit = matched.find((m) => m.gameId === mirrorGameId);
+    let item: FulfillmentItem | undefined;
+    if (hit) {
+      item = hit.item;
+      remainingMatched = matched.filter((m) => m !== hit);
+    } else if (unmatched.length > 0) {
+      item = unmatched[0];
+      remainingUnmatched = unmatched.slice(1);
+    } else {
+      item = items[0];
     }
+    if (item) {
+      allocations.push({ gameId: mirror.gameId, accountGameId: mirror.accountGameId, item });
+    }
+  }
+  for (const m of remainingMatched) {
     const accountGameId = await allocateAccountGame(supabase, m.gameId);
     if (!accountGameId) {
       unallocated.push(m);
@@ -956,26 +1006,21 @@ async function existingOrderResult(
   }
 
   if (allocations.length === 0) {
-    throw new Error(
-      `Order ${orderSn} has an orders row but no game lines, and none of its games can be ` +
+    console.error(
+      `[fulfillment] ordersn=${orderSn} has no game lines and none of its games can be ` +
         `allocated now (${matched.length === 0 ? "no listing mapping" : "no active account"}). ` +
-        `Not shipping; the webhook NACKs so Shopee retries. Add the mapping/stock.`,
+        `Falling back to the legacy mirror; see the ACTION REQUIRED log for this order.`,
     );
+    return asIs;
   }
 
-  const placeholders = placeholderItemsFor(allocations, unallocated, unmatched);
+  const placeholders = placeholderItemsFor(allocations, unallocated, remainingUnmatched);
   const { error } = await insertGameLines(supabase, existing.id, allocations, placeholders);
   if (error) {
     if (isUniqueViolation(error)) {
       const raced = await readOrderGames(supabase, existing.id);
       if (raced.length > 0) {
-        return {
-          status: "already_exists",
-          orderRowId: existing.id,
-          games: raced,
-          unmatchedItems: [],
-          unallocatedGameIds: [],
-        };
+        return { ...asIs, games: raced };
       }
     }
     throw new Error(
@@ -984,13 +1029,44 @@ async function existingOrderResult(
     );
   }
 
-  const shortfall = unmatched.length > 0 || unallocated.length > 0;
+  const shortfall = remainingUnmatched.length > 0 || unallocated.length > 0;
   return {
     status: shortfall ? "partial" : "created",
     orderRowId: existing.id,
     games: await readOrderGames(supabase, existing.id),
-    unmatchedItems: unmatched,
+    unmatchedItems: remainingUnmatched,
     unallocatedGameIds: unallocated.map((m) => m.gameId),
+  };
+}
+
+/**
+ * The answer for a push that LOST the orders-upsert race to a concurrent
+ * copy of itself. The winner writes the order row and its lines in two
+ * requests, so the loser can read the row while the lines are still being
+ * written (two round trips while 0016 is unapplied). Zero lines on an
+ * automated order here means "still being written", not "empty order":
+ * THROW so the webhook NACKs this copy without shipping or raising the
+ * zero-lines ACTION REQUIRED. The winner ships; Shopee's retry of this copy
+ * finds the lines (delivery and shipping are both latched, so it is a no-op).
+ */
+async function racedOrderResult(
+  supabase: AdminClient,
+  raced: ExistingOrder,
+  orderSn: string,
+): Promise<FulfillOrderResult> {
+  const games = await readOrderGames(supabase, raced.id);
+  if (games.length === 0 && raced.source === AUTOMATED_ORDER_SOURCE) {
+    throw new Error(
+      `Order ${orderSn} is being written by a concurrent push (row exists, lines not yet). ` +
+        `NACKing this copy; Shopee's retry will find the lines.`,
+    );
+  }
+  return {
+    status: "already_exists",
+    orderRowId: raced.id,
+    games,
+    unmatchedItems: [],
+    unallocatedGameIds: [],
   };
 }
 
@@ -1119,15 +1195,7 @@ export async function fulfillOrder(
     // Lost the race in a way that surfaced as an error rather than as an
     // ignored duplicate? Then a row exists and this is still just a retry.
     const raced = await findExistingOrder(supabase, orderSn);
-    if (raced) {
-      return {
-        status: "already_exists",
-        orderRowId: raced.id,
-        games: await readOrderGames(supabase, raced.id),
-        unmatchedItems: [],
-        unallocatedGameIds: [],
-      };
-    }
+    if (raced) return racedOrderResult(supabase, raced, orderSn);
     throw new Error(
       `Failed to insert order ${orderSn}: ${insertError.message}. ` +
         `If this is Postgres 42P10, the unique index on orders(shopee_order_id) ` +
@@ -1152,13 +1220,7 @@ export async function fulfillOrder(
           `refusing to report success.`,
       );
     }
-    return {
-      status: "already_exists",
-      orderRowId: raced.id,
-      games: await readOrderGames(supabase, raced.id),
-      unmatchedItems: [],
-      unallocatedGameIds: [],
-    };
+    return racedOrderResult(supabase, raced, orderSn);
   }
 
   const orderRowId = insertedRows[0].id;
