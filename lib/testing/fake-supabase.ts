@@ -3,7 +3,7 @@
  *
  * Supports exactly the calls lib/fulfillment.ts makes: select (with count/head),
  * eq / in / is / gte / lte / lt filters, order, limit, range, maybeSingle,
- * single, insert, upsert (onConflict + ignoreDuplicates), update. Selected
+ * single, insert, upsert (onConflict + ignoreDuplicates), update, delete. Selected
  * columns are ignored (whole rows come back). Unique keys can be declared per
  * table so duplicate inserts fail with Postgres 23505, like the real indexes.
  *
@@ -19,7 +19,7 @@ type PgError = { code: string; message: string };
 
 export interface RecordedCall {
   table: string;
-  op: "select" | "insert" | "upsert" | "update";
+  op: "select" | "insert" | "upsert" | "update" | "delete";
   inLists: Array<{ column: string; size: number }>;
   range?: [number, number];
 }
@@ -125,6 +125,10 @@ class Builder implements PromiseLike<{ data: unknown; error: PgError | null; cou
     this.updateValues = values;
     return this;
   }
+  delete() {
+    this.op = "delete";
+    return this;
+  }
   eq(column: string, value: unknown) {
     this.filters.push((r) => r[column] === value);
     return this;
@@ -216,8 +220,15 @@ class Builder implements PromiseLike<{ data: unknown; error: PgError | null; cou
       return { data: this.returning ? hit.map((r) => ({ ...r })) : null, error: null };
     }
 
+    if (this.op === "delete") {
+      const hit = this.matches();
+      const gone = new Set(hit);
+      this.db.tables[this.table] = this.db.rows(this.table).filter((r) => !gone.has(r));
+      return { data: this.returning ? hit.map((r) => ({ ...r })) : null, error: null };
+    }
+
     // select
-    let rows = this.matches().map((r) => ({ ...r }));
+    const rows = this.matches().map((r) => ({ ...r }));
     if (this.orderBy) {
       const { column, ascending } = this.orderBy;
       rows.sort((a, b) => {

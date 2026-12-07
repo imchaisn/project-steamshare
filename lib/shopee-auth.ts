@@ -12,7 +12,34 @@
 
 import { createAdminClient } from "@/utils/supabase/admin";
 import { encrypt, decrypt } from "@/lib/encryption";
-import { getValidAccessTokenWith } from "@/lib/shopee-token-refresh";
+import { getValidAccessTokenWith, REFRESH_TIMEOUT_MS } from "@/lib/shopee-token-refresh";
+
+/**
+ * POST to a Shopee token endpoint with a hard timeout (review 2026-12-08:
+ * these calls had none, so a hung refresh held its caller until the function
+ * was killed, and other callers' waits could not be sized against it). The
+ * refresh claim's lease (CLAIM_LEASE_MS) is sized to outlast this timeout.
+ */
+async function postTokenEndpoint(url: string, body: unknown, what: string): Promise<Response> {
+  try {
+    return await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const name = (err as { name?: string } | null)?.name;
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new Error(
+        `Shopee ${what} timed out after ${REFRESH_TIMEOUT_MS} ms. If Shopee processed it anyway, ` +
+          `the stored refresh token may now be spent; if later calls fail with an invalid ` +
+          `refresh_token, re-authorise the shop.`,
+      );
+    }
+    throw err;
+  }
+}
 
 const enc = new TextEncoder();
 
@@ -131,11 +158,11 @@ export async function exchangeCodeForToken(
   const partnerId = requireEnv("SHOPEE_PARTNER_ID");
   const url = `${TOKEN_HOST}${path}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, shop_id: shopId, partner_id: Number(partnerId) }),
-  });
+  const res = await postTokenEndpoint(
+    url,
+    { code, shop_id: shopId, partner_id: Number(partnerId) },
+    "GetAccessToken",
+  );
   const data = (await res.json()) as TokenResponse;
   if (data.error) {
     throw new Error(`Shopee GetAccessToken failed: ${data.error} — ${data.message}`);
@@ -153,11 +180,11 @@ export async function refreshShopToken(
   const partnerId = requireEnv("SHOPEE_PARTNER_ID");
   const url = `${TOKEN_HOST}${path}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: refreshToken, partner_id: Number(partnerId), shop_id: shopId }),
-  });
+  const res = await postTokenEndpoint(
+    url,
+    { refresh_token: refreshToken, partner_id: Number(partnerId), shop_id: shopId },
+    "RefreshAccessToken",
+  );
   const data = (await res.json()) as TokenResponse;
   if (data.error) {
     throw new Error(`Shopee RefreshAccessToken failed: ${data.error} — ${data.message}`);
@@ -229,8 +256,10 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
  *
  * refresh_token is single-use and rotates on every refresh (spec §1.6), and
  * the webhook, chat sweep, follow-up and boost jobs all call this. The
- * refresh is therefore CLAIMED with a conditional update on updated_at so
- * only one caller refreshes, and the save is retried — see
+ * refresh is therefore CLAIMED with a conditional update on updated_at, and
+ * a claim younger than CLAIM_LEASE_MS is honoured as a lease (other callers
+ * wait instead of claiming again), so only one caller refreshes; the save is
+ * retried — see
  * lib/shopee-token-refresh.ts (finding 2026-12-08).
  */
 export async function getValidAccessToken(shopId?: number): Promise<string> {

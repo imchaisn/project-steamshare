@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createAdminClient } from "@/utils/supabase/admin";
 import { verifyShopeeOrder, type VerifiedOrderGame } from "@/lib/shopee";
 import { decrypt } from "@/lib/encryption";
-import { lookupCode, resolveDisplayCredentials } from "@/lib/code-source";
+import { lookupCode, resolveDisplayCredentials, resolveSupplierTarget } from "@/lib/code-source";
 import { logSupplierFetch } from "@/lib/code-source/log";
 import { failureResponseFor } from "@/lib/code-source/outcome";
 import {
@@ -13,7 +13,8 @@ import {
   reserveLookupAttempt,
   type LookupOutcome,
 } from "@/lib/rate-limit";
-import { parseLookupBody, shouldHonourRefresh, type LookupPhase } from "@/lib/lookup-input";
+import { parseLookupBody, type LookupPhase } from "@/lib/lookup-input";
+import { claimForcedRefresh } from "@/lib/refresh-claim";
 
 /**
  * A lookup that goes to one of our other websites takes ~5.5 s there (measured
@@ -376,26 +377,42 @@ export async function POST(request: Request) {
   // It bypasses the cache and therefore always spends a redemption, which is
   // why it is opt-in: an ordinary press should be free when the value has not
   // changed. See lib/code-source/cache.ts.
-  // Forced refresh is rate-limited per GameShare order from the supplier
-  // ledger: inside REFRESH_COOLDOWN_MS of the last real fetch it is served
-  // cache-first instead, so a refresh loop cannot drain the supplier order's
-  // few redemptions (lib/lookup-input.ts). Only read when refresh is asked.
+  // Forced refresh is rate-limited per SUPPLIER ORDER (whose redemptions it
+  // spends), claimed atomically so parallel refreshes cannot all win
+  // (lib/refresh-claim.ts). Inside REFRESH_COOLDOWN_MS (15 s) of the last
+  // real fetch the refresh is REFUSED with a wait time, not quietly served
+  // from cache: the cache would usually hold the very code the buyer just
+  // said Steam rejected (review 2026-12-08). A code minted from our own
+  // Guard seed costs nothing, so its refresh is never gated.
   let forceRefresh = false;
   if (body.refresh) {
-    let lastFetchAtMs: number | null = null;
-    try {
-      const { data: last } = await supabase
-        .from("supplier_code_log")
-        .select("fetched_at")
-        .eq("order_id", verification.orderId!)
-        .order("fetched_at", { ascending: false })
-        .limit(1);
-      const at = (last as Array<{ fetched_at: string }> | null)?.[0]?.fetched_at;
-      lastFetchAtMs = at ? new Date(at).getTime() : null;
-    } catch {
-      lastFetchAtMs = null; // ledger unreadable: behave as before
+    const target = resolveSupplierTarget(targetAccount, {
+      supplierSite: game.supplierSite,
+      supplierOrderId: game.supplierOrderId,
+    });
+    if (target.useSupplier && target.site && target.supplierOrderId?.trim()) {
+      const decision = await claimForcedRefresh(supabase, {
+        site: target.site,
+        supplierOrderId: target.supplierOrderId.trim(),
+      });
+      if (!decision.honour) {
+        const wait = decision.retryAfterSeconds;
+        return finish(
+          "unavailable",
+          NextResponse.json(
+            {
+              error: `A code was fetched for this account a few seconds ago. Wait ${wait} second${
+                wait === 1 ? "" : "s"
+              }, then press the button again to get the newest code.`,
+              refreshDeferred: true,
+              retryAfterSeconds: wait,
+            },
+            { status: 429, headers: { "Retry-After": String(wait) } },
+          ),
+        );
+      }
     }
-    forceRefresh = shouldHonourRefresh(true, lastFetchAtMs, Date.now());
+    forceRefresh = true;
   }
 
   const lookup = await lookupCode(

@@ -37,11 +37,14 @@ import { sendPendingFollowUps } from "@/lib/follow-up";
 
 /**
  * Vercel's Hobby plan caps a function at 60s. A run now makes a review lookup
- * per item plus, per order, a claim, an order-detail read and a send that can
- * retry — so a full batch of 25 does NOT always fit. lib/follow-up.ts stops
- * claiming new rows after FOLLOW_UP_RUN_BUDGET_MS (40 s) and every Shopee call
- * has a 10 s timeout, so the function is not killed between a claim and its
- * send; rows left over wait for the next run.
+ * per item plus, per order, an order-detail read (15 s timeout), a claim and
+ * a send that can retry (3 attempts, 10 s timeout each) — so a full batch of
+ * 25 does NOT always fit. lib/follow-up.ts reads the order detail BEFORE
+ * claiming and stops claiming new rows after FOLLOW_UP_RUN_BUDGET_MS (60 s
+ * minus FOLLOW_UP_SEND_WORST_CASE_MS = 20 s), so even a worst-case send
+ * settles before the function is killed; rows left over wait for the next
+ * run. (Review 2026-12-08 corrected the earlier "every call has a 10 s
+ * timeout" claim, which was not true of get_order_detail or the token refresh.)
  */
 export const maxDuration = 60;
 

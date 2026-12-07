@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getValidAccessTokenWith, type RefreshDeps, type StoredTokenRow } from "./shopee-token-refresh.ts";
+import {
+  CLAIM_LEASE_MS,
+  claimLeaseActive,
+  getValidAccessTokenWith,
+  type RefreshDeps,
+  type StoredTokenRow,
+} from "./shopee-token-refresh.ts";
 
 const NOW = 1_800_000_000_000;
 
@@ -123,4 +129,111 @@ test("if the claim guard matches nothing but nobody else moved the row, it still
   assert.equal(await getValidAccessTokenWith(h.deps), "new-access");
   assert.equal(h.calls.refresh, 1);
   assert.equal(h.calls.logs.length, 1);
+});
+
+/* ── Lease (review 2026-12-08): a fresh claim locks other callers out ── */
+
+test("a caller that reads AFTER another's claim does not claim or refresh again", async () => {
+  // Two callers share one row. A claims (updated_at -> now) and its refresh
+  // is still in flight when B reads. B must wait, not refresh with the same
+  // single-use refresh token.
+  let releaseA: () => void = () => {};
+  const aRefreshGate = new Promise<void>((r) => (releaseA = r));
+  let claims = 0;
+  const h = harness({
+    row: {
+      shopId: 7,
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      accessTokenExpiresAt: new Date(NOW - 1000), // already expired: no old-token fallback
+      updatedAt: "2026-12-08T00:00:00.000000+00:00",
+    },
+  });
+  h.deps.claim = async (_shop, expected) => {
+    if (expected !== h.getRow().updatedAt) return false;
+    claims += 1;
+    h.setRow({ ...h.getRow(), updatedAt: new Date(NOW).toISOString() });
+    return true;
+  };
+  const realRefresh = h.deps.refresh;
+  h.deps.refresh = async (...args) => {
+    await aRefreshGate;
+    return realRefresh(...args);
+  };
+  // B's first poll lets A's refresh finish.
+  h.deps.sleep = async () => {
+    releaseA();
+    await new Promise((r) => setImmediate(r));
+  };
+
+  const a = getValidAccessTokenWith(h.deps);
+  await new Promise((r) => setImmediate(r)); // A has claimed and is inside refresh
+  const b = getValidAccessTokenWith(h.deps);
+
+  assert.equal(await a, "new-access");
+  assert.equal(await b, "new-access");
+  assert.equal(claims, 1, "only one claim");
+  assert.equal(h.calls.refresh, 1, "the refresh token is spent exactly once");
+});
+
+test("inside a fresh lease a still-valid old token is used at once", async () => {
+  let claimed = false;
+  const h = harness({
+    row: {
+      shopId: 7,
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      accessTokenExpiresAt: new Date(NOW + 5 * 60_000),
+      updatedAt: new Date(NOW - 2000).toISOString(), // claimed 2 s ago
+    },
+    claim: async () => {
+      claimed = true;
+      return true;
+    },
+  });
+  assert.equal(await getValidAccessTokenWith(h.deps), "old-access");
+  assert.equal(claimed, false);
+  assert.equal(h.calls.refresh, 0);
+});
+
+test("a lease older than CLAIM_LEASE_MS (dead winner) is claimed and refreshed", async () => {
+  const h = harness({
+    row: {
+      shopId: 7,
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      accessTokenExpiresAt: new Date(NOW - 1000),
+      updatedAt: new Date(NOW - CLAIM_LEASE_MS - 1000).toISOString(),
+    },
+  });
+  assert.equal(await getValidAccessTokenWith(h.deps), "new-access");
+  assert.equal(h.calls.refresh, 1);
+});
+
+test("claimLeaseActive ignores junk and far-future timestamps", () => {
+  assert.equal(claimLeaseActive("x", NOW), false);
+  assert.equal(claimLeaseActive(new Date(NOW - 1000).toISOString(), NOW), true);
+  assert.equal(claimLeaseActive(new Date(NOW + 10 * 60_000).toISOString(), NOW), false);
+  assert.equal(claimLeaseActive(new Date(NOW - CLAIM_LEASE_MS).toISOString(), NOW), false);
+});
+
+test("a loser waits out a slow refresh (several seconds) instead of failing", async () => {
+  // The winner's refresh takes ~5 s; with a 500 ms poll the loser must still
+  // be waiting when it lands.
+  let polls = 0;
+  const h = harness({
+    row: {
+      shopId: 7,
+      accessToken: "dead",
+      refreshToken: "r",
+      accessTokenExpiresAt: new Date(NOW - 1000),
+      updatedAt: new Date(NOW - 500).toISOString(), // someone else's fresh claim
+    },
+  });
+  h.deps.sleep = async () => {
+    polls += 1;
+    if (polls === 10) h.setRow({ ...h.getRow(), accessToken: "winner-access" });
+  };
+  assert.equal(await getValidAccessTokenWith(h.deps), "winner-access");
+  assert.equal(h.calls.refresh, 0);
 });

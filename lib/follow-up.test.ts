@@ -167,3 +167,23 @@ test("a claimed row carries a visible marker until the send is settled", async (
   assert.match(FOLLOW_UP_CLAIM_MARKER, /claimed/i);
   assert.match(FOLLOW_UP_CLAIM_MARKER, /pending/i);
 });
+
+test("the claim deadline leaves room for a worst-case send before maxDuration", async () => {
+  const { FOLLOW_UP_RUN_BUDGET_MS, FOLLOW_UP_SEND_WORST_CASE_MS, FOLLOW_UP_MAX_DURATION_MS } =
+    await import("./follow-up.ts");
+  // send: 3 attempts x 10 s timeout + 2 backoffs of up to ~3.5 s
+  assert.ok(FOLLOW_UP_SEND_WORST_CASE_MS >= 3 * 10_000 + 2 * 3_500);
+  assert.ok(FOLLOW_UP_RUN_BUDGET_MS + FOLLOW_UP_SEND_WORST_CASE_MS <= FOLLOW_UP_MAX_DURATION_MS);
+});
+
+test("the order-detail read happens before the claim, not between claim and send", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./follow-up.ts", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("async function followUpOnce("));
+  const detailAt = fn.indexOf("getOrderDetail(orderSn)");
+  const claimAt = fn.indexOf("follow_up_error: FOLLOW_UP_CLAIM_MARKER");
+  const sendAt = fn.indexOf("sendBuyerMessage(");
+  assert.ok(detailAt > 0 && claimAt > 0 && sendAt > 0);
+  assert.ok(detailAt < claimAt, "detail read must precede the claim");
+  assert.ok(claimAt < sendAt);
+});

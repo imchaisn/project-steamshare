@@ -34,3 +34,22 @@ test("a malformed payload is rejected even if it were signed", async () => {
   assert.equal(await verifySession("v1.notanumber.abcd", SECRET), false);
   assert.equal(await verifySession("garbage", SECRET), false);
 });
+
+/* ── Known-device marker (review 2026-12-08) ── */
+import { signKnownDevice, verifyKnownDevice, KNOWN_DEVICE_MAX_AGE } from "./auth.ts";
+
+test("a known-device marker verifies, and is never accepted as a session", async () => {
+  const kd = await signKnownDevice(SECRET);
+  assert.equal(await verifyKnownDevice(kd, SECRET), true);
+  assert.equal(await verifySession(kd, SECRET), false);
+  const session = await signSession(SECRET);
+  assert.equal(await verifyKnownDevice(session, SECRET), false);
+});
+
+test("a known-device marker from another secret, or too old, is rejected", async () => {
+  assert.equal(await verifyKnownDevice(await signKnownDevice("other"), SECRET), false);
+  const now = Date.now();
+  const old = await signKnownDevice(SECRET, now - KNOWN_DEVICE_MAX_AGE * 1000 - 1000);
+  assert.equal(await verifyKnownDevice(old, SECRET, now), false);
+  assert.equal(await verifyKnownDevice("", SECRET), false);
+});

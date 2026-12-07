@@ -84,6 +84,48 @@ export async function verifySession(
   }
 }
 
+/* ── Known-device marker (review 2026-12-08) ─────────────────────────────
+ * Set by a SUCCESSFUL admin login and sent back only to /api/auth/*. It grants
+ * nothing on its own — it is not a session, and verifySession() rejects it
+ * (different payload prefix). Its one use: lib/login-throttle.ts exempts a
+ * browser carrying it from the GLOBAL failed-login cap, so a spray from many
+ * addresses cannot lock the owner out of /admin. The per-IP cap still applies.
+ */
+export const KNOWN_DEVICE_COOKIE = "steamshare_known_device";
+export const KNOWN_DEVICE_MAX_AGE = 60 * 60 * 24 * 180; // 180 days
+export const KNOWN_DEVICE_COOKIE_PATH = "/api/auth";
+
+export async function signKnownDevice(secret: string, nowMs: number = Date.now()): Promise<string> {
+  const payload = `kd1.${nowMs}`;
+  const key = await importKey(secret);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
+  return `${payload}.${hex(sigBuf)}`;
+}
+
+export async function verifyKnownDevice(
+  value: string,
+  secret: string,
+  nowMs: number = Date.now(),
+): Promise<boolean> {
+  if (!value || !secret) return false;
+  const lastDot = value.lastIndexOf(".");
+  if (lastDot === -1) return false;
+  const payload = value.slice(0, lastDot);
+  const sigHex = value.slice(lastDot + 1);
+  const match = /^kd1\.(\d{1,16})$/.exec(payload);
+  if (!match) return false;
+  const issuedAt = Number(match[1]);
+  if (!Number.isFinite(issuedAt)) return false;
+  if (issuedAt > nowMs + FUTURE_SKEW_MS) return false;
+  if (nowMs - issuedAt > KNOWN_DEVICE_MAX_AGE * 1000) return false;
+  try {
+    const key = await importKey(secret);
+    return await crypto.subtle.verify("HMAC", key, unhex(sigHex), enc.encode(payload));
+  } catch {
+    return false;
+  }
+}
+
 /** Verify the x-api-secret header for programmatic callers. */
 export function verifyApiSecret(headerValue: string | null): boolean {
   const expected = process.env.API_SECRET;

@@ -62,20 +62,23 @@ export function parseLookupBody(raw: unknown): ParsedLookupBody {
 }
 
 /**
- * Minimum gap between two supplier fetches for one GameShare order before a
+ * Minimum gap between two supplier fetches for one SUPPLIER ORDER before a
  * `refresh: true` is honoured again.
  *
  * WHY (finding 2026-12-08): `refresh` bypasses the cache and always spends a
  * supplier redemption, and a supplier order holds only ~5-6 — shared by every
- * game behind it. Anyone with an order id could loop refresh:true and lock
- * every buyer on that supplier order out. Inside the cooldown the request is
- * served cache-first instead (a cache miss still fetches).
+ * game behind it. A refresh loop could lock every buyer on that supplier
+ * order out.
  *
- * 60 s, decided here: long enough to stop a loop, short enough that a buyer
- * whose Steam login asked for a NEW emailed code waits at most a minute.
- * Retune if buyers report being stuck on an old code.
+ * REVIEW 2026-12-08: it was 60 s — the same as the code cache's TTL — so a
+ * buyer who logged in again and pressed "get the newest code" within a minute
+ * was served the cached, already-rejected code with no explanation. It is now
+ * well under the cache TTL, just enough to stop a tight loop, and a refused
+ * refresh is ANSWERED (429 with the seconds to wait) instead of silently
+ * served from cache. It is keyed on the supplier order, not the GameShare
+ * order, and claimed atomically (lib/refresh-claim.ts).
  */
-export const REFRESH_COOLDOWN_MS = 60_000;
+export const REFRESH_COOLDOWN_MS = 15_000;
 
 export function shouldHonourRefresh(
   requested: boolean,
@@ -85,4 +88,9 @@ export function shouldHonourRefresh(
   if (!requested) return false;
   if (lastFetchAtMs === null) return true;
   return nowMs - lastFetchAtMs > REFRESH_COOLDOWN_MS;
+}
+
+/** Whole seconds until a refresh after `lastAtMs` is allowed again (>= 1). */
+export function refreshRetryAfterSeconds(lastAtMs: number, nowMs: number): number {
+  return Math.max(1, Math.ceil((lastAtMs + REFRESH_COOLDOWN_MS - nowMs) / 1000));
 }

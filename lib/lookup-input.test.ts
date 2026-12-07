@@ -59,7 +59,7 @@ test("a forced refresh is honoured when nothing was fetched for this order recen
   assert.equal(shouldHonourRefresh(true, 1_000_000 - REFRESH_COOLDOWN_MS - 1, 1_000_000), true);
 });
 
-test("a forced refresh inside the cooldown is downgraded to a normal (cache-first) lookup", async () => {
+test("a forced refresh inside the cooldown is refused", async () => {
   const { shouldHonourRefresh } = await import("./lookup-input.ts");
   assert.equal(shouldHonourRefresh(true, 1_000_000 - 5_000, 1_000_000), false);
 });
@@ -67,4 +67,16 @@ test("a forced refresh inside the cooldown is downgraded to a normal (cache-firs
 test("no refresh requested stays no refresh", async () => {
   const { shouldHonourRefresh } = await import("./lookup-input.ts");
   assert.equal(shouldHonourRefresh(false, null, 1_000_000), false);
+});
+
+test("the refresh cooldown is well under the code cache TTL, so a re-login is not served the old code", async () => {
+  const { REFRESH_COOLDOWN_MS } = await import("./lookup-input.ts");
+  assert.ok(REFRESH_COOLDOWN_MS <= 20_000);
+  assert.ok(REFRESH_COOLDOWN_MS < 60_000 / 2);
+});
+
+test("a refused refresh says how many seconds to wait", async () => {
+  const { refreshRetryAfterSeconds, REFRESH_COOLDOWN_MS } = await import("./lookup-input.ts");
+  assert.equal(refreshRetryAfterSeconds(1_000_000, 1_000_000), Math.ceil(REFRESH_COOLDOWN_MS / 1000));
+  assert.equal(refreshRetryAfterSeconds(1_000_000, 1_000_000 + REFRESH_COOLDOWN_MS + 5_000), 1);
 });

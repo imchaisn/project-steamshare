@@ -25,9 +25,20 @@
  *      logs the new pair ENCRYPTED (never plaintext) so it can be recovered
  *      from the logs with ACCOUNTS_ENCRYPTION_KEY, then throws.
  *
+ * THE CLAIM IS A LEASE (review 2026-12-08). Moving updated_at alone did not
+ * lock anyone out: a caller that read the row AFTER the winner's claim saw
+ * the new updated_at, claimed on it, and refreshed with the same single-use
+ * refresh token while the winner's refresh was still in flight. So a row whose
+ * access token is inside the refresh buffer AND whose updated_at is younger
+ * than CLAIM_LEASE_MS is treated as "a refresh is running": the caller goes
+ * straight to the wait path and never claims. (A successful save also moves
+ * updated_at, but it leaves a fresh 4-hour token, which returns before this
+ * check.) The lease is longer than the refresh timeout plus every save retry,
+ * so a live winner always finishes inside it.
+ *
  * A winner that dies after claiming but before refreshing leaves the stored
- * refresh token unspent; the next caller's claim (on the new updated_at)
- * succeeds and refreshes normally. A winner that dies between Shopee's
+ * refresh token unspent; once its lease is older than CLAIM_LEASE_MS the next
+ * caller claims and refreshes normally. A winner that dies between Shopee's
  * answer and the save is the one window this cannot close without moving the
  * refresh into the database itself.
  */
@@ -63,9 +74,37 @@ export const REFRESH_BUFFER_MS = 15 * 60 * 1000;
 export const STILL_VALID_MARGIN_MS = 30 * 1000;
 export const SAVE_ATTEMPTS = 3;
 const SAVE_BACKOFF_MS = [0, 250, 1000];
-/** How long a loser waits for the winner's save, in total. */
-const LOSER_POLLS = 6;
+/**
+ * Upper bound on one call to Shopee's refresh endpoint (enforced in
+ * refreshShopToken, lib/shopee-auth.ts). Normally well under a second.
+ */
+export const REFRESH_TIMEOUT_MS = 10_000;
+/**
+ * A claim younger than this means another caller's refresh is (or may be)
+ * still running. Covers REFRESH_TIMEOUT_MS + the save retries with room to
+ * spare; only a dead winner ever holds it to the end.
+ */
+export const CLAIM_LEASE_MS = 30_000;
+/**
+ * How long a loser waits for the winner's save, in total (LOSER_POLLS x
+ * LOSER_POLL_MS = 15 s): at least the refresh timeout plus the save retries,
+ * so a slow but live refresh is waited out instead of failing every caller.
+ */
+const LOSER_POLLS = 30;
 const LOSER_POLL_MS = 500;
+
+/**
+ * True when `updatedAt` is a claim (or save) made less than CLAIM_LEASE_MS
+ * ago. Unparseable values are never a lease. A timestamp far in the future
+ * (clock skew beyond the lease) is ignored rather than trusted, so a bad
+ * clock cannot hold the lease indefinitely.
+ */
+export function claimLeaseActive(updatedAt: string, nowMs: number): boolean {
+  const at = Date.parse(updatedAt);
+  if (!Number.isFinite(at)) return false;
+  const age = nowMs - at;
+  return age > -CLAIM_LEASE_MS && age < CLAIM_LEASE_MS;
+}
 
 export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string> {
   const stored = await deps.read();
@@ -77,6 +116,13 @@ export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string
 
   if (stored.accessTokenExpiresAt.getTime() - deps.now() > REFRESH_BUFFER_MS) {
     return stored.accessToken;
+  }
+
+  // Someone claimed moments ago and has not saved yet: their refresh is in
+  // flight with the stored refresh token. Claiming again would spend that
+  // single-use token a second time.
+  if (claimLeaseActive(stored.updatedAt, deps.now())) {
+    return waitForOtherRefresh(deps, stored);
   }
 
   const won = await deps.claim(stored.shopId, stored.updatedAt);

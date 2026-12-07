@@ -415,8 +415,10 @@ async function deliverGameOnce(
     const detail =
       `Cannot build the delivery message for ordersn=${orderSn} game ${orderGameId}: ${missing} ` +
       `could not be resolved. Either this is a PLACEHOLDER line (an item the buyer paid for ` +
-      `that was unmapped or had no active account — set its account_game_id and the next ` +
-      `push delivers it) or the allocated account/game data is broken. Fix it, then resend.`;
+      `that was unmapped or had no active account) or the allocated account/game data is ` +
+      `broken. Fix it, then deliver to the buyer BY HAND now: setting account_game_id does ` +
+      `not trigger a delivery, and the next Shopee push for this order only comes on a ` +
+      `status change (days away at auto-complete, or never once COMPLETED).`;
     console.error(`[shopee-webhook] ACTION REQUIRED — ${detail}`);
     await recordDeliveryError(supabase, orderGameId, detail, latchTable);
     return false;
@@ -984,8 +986,11 @@ async function runFulfillment(
       `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is PARTIALLY fulfilled: ` +
         `${fulfilled.games.filter((g) => g.accountGameId !== null).length} of ${fulfilled.games.length} ` +
         `line(s) served. ${gaps.join(" | ")}. The buyer HAS paid for the rest — ` +
-        `fix the gap, then set account_game_id on the placeholder order_games line(s) ` +
-        `(the next Shopee push for this order delivers them) or message them by hand. ` +
+        `fix the gap, set account_game_id on the placeholder order_games line(s) for the ` +
+        `record, and message the buyer the missing game BY HAND now (or refund it). Do NOT ` +
+        `wait for a push: this order is being shipped now, its SHIPPED push arrives within ` +
+        `seconds, and the next one only comes when the buyer confirms receipt or Shopee ` +
+        `auto-completes days later (none at all once COMPLETED). ` +
         `Delivering and shipping what we can; returning 200.`,
     );
   }

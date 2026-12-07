@@ -86,7 +86,7 @@ const DEFAULT_FETCHERS: Record<SupplierSite, SupplierFetch> = {
  * ONCE and shared by lookupCode and resolveDisplayCredentials below, so the
  * order-mapping-wins-over-account-default rule can't drift between the two.
  */
-function resolveSupplierTarget(
+export function resolveSupplierTarget(
   account: CodeSourceAccount,
   orderMapping?: OrderSupplierMapping | null,
 ): { useSupplier: boolean; site: string | null; supplierOrderId: string | null } {

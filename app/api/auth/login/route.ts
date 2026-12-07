@@ -1,18 +1,56 @@
 import { NextResponse } from "next/server";
-import { COOKIE_NAME, COOKIE_MAX_AGE, signSession } from "@/lib/auth";
+import {
+  COOKIE_NAME,
+  COOKIE_MAX_AGE,
+  KNOWN_DEVICE_COOKIE,
+  KNOWN_DEVICE_COOKIE_PATH,
+  KNOWN_DEVICE_MAX_AGE,
+  signKnownDevice,
+  signSession,
+  verifyApiSecret,
+  verifyKnownDevice,
+} from "@/lib/auth";
 import { getClientIp } from "@/lib/rate-limit";
 import {
+  clearLoginReservation,
   constantTimeEqual,
-  isLoginThrottled,
   recordLoginFailure,
+  reserveLoginAttempt,
 } from "@/lib/login-throttle";
+
+function readCookie(request: Request, name: string): string {
+  const header = request.headers.get("cookie") ?? "";
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    try {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
 
 export async function POST(request: Request) {
   const ip = getClientIp(request);
+  const authSecret = process.env.AUTH_SECRET;
 
-  // Throttle BEFORE comparing, so a blocked caller learns nothing about the
-  // password. See lib/login-throttle.ts (finding 2026-12-08).
-  if (await isLoginThrottled(ip)) {
+  // Exempt from the GLOBAL failed-login cap only (the per-IP cap still
+  // applies): a caller holding API_SECRET, or a browser that has logged in
+  // successfully before. See lib/login-throttle.ts (review 2026-12-08).
+  const trusted =
+    verifyApiSecret(request.headers.get("x-api-secret")) ||
+    (authSecret
+      ? await verifyKnownDevice(readCookie(request, KNOWN_DEVICE_COOKIE), authSecret)
+      : false);
+
+  // Reserve this attempt's failure rows and check BEFORE comparing, so a
+  // blocked caller learns nothing about the password and parallel guesses
+  // count each other.
+  const reservation = await reserveLoginAttempt(ip, { trusted });
+  if (reservation.blocked) {
     return NextResponse.json(
       { error: "Too many failed attempts. Wait 15 minutes and try again." },
       { status: 429, headers: { "Retry-After": "900" } },
@@ -33,11 +71,14 @@ export async function POST(request: Request) {
     !expected ||
     !constantTimeEqual(password, expected)
   ) {
-    await recordLoginFailure(ip);
+    // With a reservation the failure is already recorded (its rows stay).
+    if (reservation.reservedIds.length === 0) await recordLoginFailure(ip);
     return NextResponse.json({ error: "Invalid password" }, { status: 401 });
   }
 
-  const authSecret = process.env.AUTH_SECRET;
+  // Correct password: this attempt was not a failure.
+  await clearLoginReservation(reservation.reservedIds);
+
   if (!authSecret) {
     return NextResponse.json(
       { error: "Server misconfigured: AUTH_SECRET not set" },
@@ -53,6 +94,15 @@ export async function POST(request: Request) {
     sameSite: "lax",
     maxAge: COOKIE_MAX_AGE,
     path: "/",
+  });
+  // Marks this browser as the owner's for the global-cap exemption. Grants no
+  // access by itself; sent back only to /api/auth/*.
+  response.cookies.set(KNOWN_DEVICE_COOKIE, await signKnownDevice(authSecret), {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict",
+    maxAge: KNOWN_DEVICE_MAX_AGE,
+    path: KNOWN_DEVICE_COOKIE_PATH,
   });
   return response;
 }
