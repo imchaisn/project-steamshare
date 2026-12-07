@@ -2,16 +2,19 @@
 
 **Branch:** `claude/credit-spend-automation-deadline-dced34`. **Base:** `master` at `206d5bc` (PR #5).
 **Written:** 2026-12-08 01:30 +07:00 by the deploy-readiness critic, overnight, owner asleep.
+**Updated:** 2026-12-08 01:50 +07:00 for round 3 (committed as `89bde64`) and the uncommitted round-4
+working tree, including the new route integration tests.
 **Status: NOTHING HERE IS DEPLOYED.** Nobody pushed, merged, migrated or wrote to anything live.
 
 Tags follow TEAM.md section 7: `FACT-V` means I ran or read it tonight. `FACT-S` means a repo file
 says so. `ASSUMPTION` means I inferred it. `UNVERIFIED` means it has to be checked before anyone
 relies on it.
 
-What this doc covers: the five commits in `git log 206d5bc..HEAD` and the **uncommitted round-3
-fixes in the working tree** (13 modified files, listed in section 1.6). Those round-3 fixes are
-**not committed**. They must be committed and re-reviewed before anything merges, because the
-committed `fe84853` alone still has the three round-3 problems (section 1.6).
+What this doc covers: the seven commits in `git log 206d5bc..HEAD` (`eec5b59`, `5488bd3`,
+`fe84853`, `3fe165d`, `f9c05dd`, round 3 = `89bde64`, docs = `2bda751`) and the **uncommitted
+round-4 working tree** (9 modified files plus the new `lib/routes/` tests and the `package.json`
+test glob, section 1.10). Round 3 is now committed; `fe84853` must never ship without `89bde64`.
+Round 4 must be committed and re-reviewed before anything merges.
 
 ---
 
@@ -21,13 +24,14 @@ committed `fe84853` alone still has the three round-3 problems (section 1.6).
 |---|---|---|
 | **1. Safe first** | `3fe165d` CI and test scripts, `f9c05dd` docs | No. Neither one changes runtime code. |
 | **2. Safe, buyer-visible** | `eec5b59` buyer-site redesign | A 5-minute look on a phone after deploy |
-| **3. Owner review, then ship together** | `5488bd3` + `fe84853` + the round-3 working tree (fulfilment, lookup, follow-up, chat sweep, token refresh, admin login) | **Yes.** These touch money, credentials and the Shopee token. |
-| **Do NOT ship as-is** | `fe84853` without the round-3 working-tree fixes | Known-device marker had unlimited guessing, lasted 180 days and survived logout. A failed token refresh held the lease for 30 s and waiters never took over. |
+| **3. Owner review, then ship together** | `5488bd3` + `fe84853` + `89bde64` (round 3) + the round-4 working tree once committed (fulfilment, lookup, follow-up, chat sweep, token refresh, admin login) | **Yes.** These touch money, credentials and the Shopee token. |
+| **Do NOT ship as-is** | `fe84853` without `89bde64` | Known-device marker had unlimited guessing, lasted 180 days and survived logout. A failed token refresh held the lease for 30 s and waiters never took over. |
+| **Do NOT ship as-is** | `89bde64` without round 4 | Two same-millisecond token claimers could release each other's lease; an unsigned `null` webhook body returned 500; the lookup code phase could pair a pinned username with another account's password (section 1.10). |
 | **Do NOT commit to the public repo without review** | `docs/listing-copy-proposals-2026-12.md`, `docs/shorts-traffic-pipeline.md` (untracked) | Yes. See section 5. |
 
 Can the batches be split? `FACT-V` (`git merge-tree`, no checkout): `3fe165d` and `f9c05dd` each
 cherry-pick cleanly onto `206d5bc`. `eec5b59` is the first commit on the branch, so it can ship
-alone. The working-tree `app/page.tsx` fix (retry after a deferred refresh) needs `5488bd3`/`fe84853`
+alone. The `89bde64` `app/page.tsx` fix (retry after a deferred refresh) needs `5488bd3`/`fe84853`
 (the `refreshDeferred` answer from `/api/lookup`), so it ships with batch 3, not with the redesign.
 
 ---
@@ -107,11 +111,13 @@ writes is listed under each change.
   - A forced refresh on a **supplier** order is claimed atomically (`lib/refresh-claim.ts`). Inside
     `REFRESH_COOLDOWN_MS` it is refused with HTTP 429 `refreshDeferred` and a wait time. TOTP refreshes
     are never gated.
-- **Doc drift:** CHECKPOINT ("What changed", item 2) says the cooldown is **60 s**. The code says
-  **15 s**: `FACT-V`, `REFRESH_COOLDOWN_MS = 15_000` in `lib/lookup-input.ts`. Fix CHECKPOINT.
+- **Cooldown:** **15 s**, `FACT-V`, `REFRESH_COOLDOWN_MS = 15_000` in `lib/lookup-input.ts`.
+  CHECKPOINT now says 15 s too (it said 60 s before the 01:50 update).
+- **Round 4 (working tree):** the code phase leaves `password` out when the caller pins a username
+  different from the stored account's. Covered in `lib/routes/lookup.test.ts`.
 - **Risk: low to medium.**
   - A buyer pressing "new code" twice quickly on a supplier order now sees a wait message instead of
-    a code. The working-tree `app/page.tsx` makes the "Try again" button re-request a forced refresh,
+    a code. `89bde64`'s `app/page.tsx` makes the "Try again" button re-request a forced refresh,
     so the buyer is not served the cached code that Steam rejected.
   - A legitimate client that sends a non-string field now gets a 400. Only our own page calls this
     route (`ASSUMPTION`).
@@ -121,13 +127,13 @@ writes is listed under each change.
 - **Roll back:** Vercel rollback. Reserved rows in `lookup_attempts` age out of the 15-minute window
   by themselves.
 
-### 1.4 `5488bd3` + `fe84853` + working tree: post-delivery follow-up
+### 1.4 `5488bd3` + `fe84853` + `89bde64`: post-delivery follow-up
 
 - **What:**
   - The check-in is skipped for orders in cancel or return (`followUpStatusDecision()`).
   - The order detail is read **before** the claim.
   - No new row is claimed after `FOLLOW_UP_RUN_BUDGET_MS` (60 s − 40 s = 20 s into the run).
-  - Working tree: a failure before the claim now counts an attempt (`recordPreClaimFailure`, only
+  - `89bde64`: a failure before the claim now counts an attempt (`recordPreClaimFailure`, only
     while `follow_up_sent_at` is null), so the 3-attempt cap retires rows that can never succeed.
 - **Risk: low.** The worst outcome is a follow-up that is late or skipped. A buyer cannot lose access
   through this path.
@@ -143,22 +149,30 @@ writes is listed under each change.
 ### 1.5 `5488bd3` Chat sweep
 
 - **What:** a failed send stays with its conversation, the reply limit counts replies rather than
-  reads, and reads are paged.
+  reads, and reads are paged. Round 4 (working tree): a non-2xx `send_message` answer is never
+  counted as sent; a 5xx is logged as "delivery unknown, not retried".
 - **Risk: low to medium.** This code sends messages to buyers.
 - **Verify:** the next GitHub Actions `chat-sweep` run (it really fires every ~5-26 h, owner action 6).
   Read the summary in the Actions log. The number of replies should not exceed the number of buyers
   who wrote in.
 - **Roll back:** Vercel rollback.
 
-### 1.6 Token refresh: `5488bd3` + `fe84853` + working tree
+### 1.6 Token refresh: `5488bd3` + `fe84853` + `89bde64` + round-4 working tree
 
 - **What:** the single-use Shopee refresh token is protected by a claim lease on
-  `shopee_auth.updated_at`. Working tree (round 3):
+  `shopee_auth.updated_at`. Round 3 (`89bde64`):
   - the claim writes a timestamp the caller chose (`claimAt`);
   - a failed claim or refresh **releases** the lease;
   - a waiter re-reads on every poll and **takes over once** after the lease lapses;
   - `REFRESH_TIMEOUT_MS` goes from 10 s to **25 s**, `CLAIM_LEASE_MS` from 30 s to **45 s**, and the
     waiter budget from 15 s to **30 s**.
+
+  Round 4 (working tree):
+  - the claim time carries three random microsecond digits (`uniqueClaimAt`), so two callers that
+    claim in the same millisecond cannot release each other's lease;
+  - the release returns whether a row matched and logs "lease released" or "nothing to release";
+  - the "Shopee completed this one, re-authorise" hint prints only for a failure after a refresh
+    was sent, not for a failed claim. New tests in `lib/shopee-token-refresh.test.ts`.
 - **Risk to live buyers: HIGH if wrong.** A spent refresh token locks the shop out of the Open API
   until the owner re-authorises. Until then nothing fulfils, ships or sends chat.
 - **What needs your eyes:**
@@ -187,11 +201,11 @@ writes is listed under each change.
 
 - **What:**
   - `lib/login-throttle.ts` sets a per-IP cap of 10 failures per 15 min (IPv6 counted per /64).
-  - The shared caps depend on the caller's tier (working tree): `untrusted` 100 in `login:*`,
-    `device` 20 in `login:kd`, `api` none.
+  - The shared caps depend on the caller's tier (`89bde64`): `untrusted` 100 in `login:*`,
+    `device` 20 in `login:kd`, `api` (valid `x-api-secret`) none. The per-IP cap applies to all.
   - Session expiry (30 days, 5 minutes of future skew) is now enforced on the server.
-  - New `POST /api/auth/logout`, which clears the session and, in the working tree, the marker.
-  - Working tree: the known-device marker lasts **30 days, sliding**. `proxy.ts` re-issues it on every
+  - New `POST /api/auth/logout`, which clears the session and (`89bde64`) the marker.
+  - `89bde64`: the known-device marker lasts **30 days, sliding**. `proxy.ts` re-issues it on every
     `GET /admin*` made with a valid session. It can be revoked through `KNOWN_DEVICE_GENERATION`.
   - `lookup_attempts` is reused, so no migration is needed. The throttle **fails open** on database
     errors.
@@ -203,7 +217,7 @@ writes is listed under each change.
   - With the **committed** `fe84853` only, the marker was minted on a successful login and nowhere
     else. An owner with a still-valid session would never get one, and could be locked out once the
     session expired during a spray.
-  - With the **working-tree** fix, simply **opening `/admin` once after the deploy** issues the marker.
+  - With `89bde64`, simply **opening `/admin` once after the deploy** issues the marker.
   - Belt and braces: after the deploy, open `/admin` on each device you use. On the one you use most,
     log in once fresh.
 - **Escape hatch, if locked out anyway:** send `DELETE /api/admin/rate-limit?ip=login:*` (or
@@ -217,7 +231,9 @@ writes is listed under each change.
   2. Open `/admin`. The response carries a fresh `Set-Cookie` for the marker.
   3. Try one wrong password. It should return 401. Do **not** burn 10.
   4. **There is no logout button in the UI** (`FACT-V`: nothing under `app/` or `components/` calls
-     `/api/auth/logout`). To test logout, run this in the devtools console on the site:
+     `/api/auth/logout`; round 4 corrected the code comments that claimed logout protects a shared
+     PC, and a button in `app/admin/page.tsx` is an owner decision). To test logout, run this in the
+     devtools console on the site:
      `fetch('/api/auth/logout',{method:'POST'})`. Both cookies should be gone, and `/admin` should
      redirect to login.
 - **Roll back:** Vercel rollback. `login:*` rows age out of the window.
@@ -234,7 +250,8 @@ writes is listed under each change.
 - **Verify:** the Actions tab shows "Tests" green on the pushed branch or PR.
   - `UNVERIFIED`: whether master's own tests pass under this workflow if `3fe165d` is cherry-picked
     alone.
-  - The workflow pins Node 24. The test command needs Node 22.9 or later.
+  - The workflow pins Node 24. The unit tests need Node 22.9 or later; the `lib/routes/` tests
+    need **Node 22.15 or later** (`node:module` `registerHooks`). `FACT-V`: they ran on v26.3.0.
 - **Roll back:** revert the commit.
 
 ### 1.9 `f9c05dd` Docs
@@ -245,17 +262,47 @@ writes is listed under each change.
   Pushing this commit hides nothing that is already public.
 - **Roll back:** not needed.
 
+### 1.10 Round 4: uncommitted working tree (route tests + four fixes)
+
+- **What:**
+  - **Route integration tests**, new folder `lib/routes/` (113 tests), added to the `npm test` glob
+    in `package.json`:
+    - `webhook-shopee.test.ts`: signature check, push log, disputed and cancelled branches,
+      delivery and ship latches, the null-body / numeric-ordersn cases;
+    - `lookup.test.ts`: input validation, attempt reservation, `refreshDeferred` 429, the pinned
+      username case;
+    - `auth.test.ts`: login tiers and caps, marker minting, logout, `proxy.ts` marker re-issue;
+    - `crons.test.ts`: follow-up, chat-sweep and boost cron handlers.
+
+    Each calls the real handler with fetch stubbed (any unexpected request throws) and the in-memory
+    `lib/testing/fake-supabase.ts`, via a `node:module` resolve hook for the `@/` alias. No
+    production seam was added. The webhook test subclasses the fake to apply column defaults
+    (the shared fake does not), which later route tests may need too.
+  - **Webhook** (`app/api/webhooks/shopee/route.ts`): the parsed body is used only if it is a plain
+    object, and `ordersn` only if it is a string, so an unsigned `null` body no longer returns 500.
+  - **Lookup** (`app/api/lookup/route.ts`): pinned-username code phase omits `password` (1.3).
+  - **Chat sweep send** (`lib/chat-sweep.ts`): non-2xx is never "sent" (1.5).
+  - **Token refresh** (`lib/shopee-token-refresh.ts`, `lib/shopee-auth.ts`): unique claim time,
+    release result, stage-aware log (1.6).
+  - **Comments only** (`lib/auth.ts`, `app/api/auth/login/route.ts`, `app/api/auth/logout/route.ts`):
+    logout is not called by any page yet (1.7).
+- **Risk: low**, and each fix narrows an existing round-3 path. The tests change nothing at runtime.
+- **Verify:** as for 1.3, 1.5 and 1.6. Before merging: commit, then `npm test` and
+  `npm run typecheck` again.
+- **Roll back:** Vercel rollback. It writes no new kind of data.
+
 ---
 
 ## 2. Pre-deploy gate
 
 | Gate | State |
 |---|---|
-| `npm run typecheck` | **PASS**, `FACT-V` 2026-12-08 01:24 +07:00, on the working tree (committed + round-3) |
-| `npm test` | **PASS, 411/411**, `FACT-V` same run, working tree |
+| `npm run typecheck` | **PASS**, `FACT-V` 2026-12-08 01:47 +07:00, on the working tree (seven commits + round 4) |
+| `npm test` | **PASS, 527/527** (414 lib + 113 `lib/routes/`), `FACT-V` 2026-12-08 01:47 +07:00, working tree. Was 411/411 at 01:24, before round 4 and the route tests. |
 | `npx next typegen` + typecheck in CI | Not run tonight. Runs automatically once the branch is pushed. |
 | `next build` | **NOT RUN.** Forbidden tonight. Let the Vercel preview build of the pushed branch prove it, or run it locally before merging. |
-| Round-3 fixes committed | **NO.** 13 working-tree files, all uncommitted. Commit, then run tests again. |
+| Round-3 fixes committed | **YES**, `89bde64`. |
+| Round-4 fixes committed | **NO.** 9 modified files, `package.json` and the untracked `lib/routes/`. Commit, then run tests again. |
 | Migrations required | **None.** 0015 and 0016 are optional (owner action 4). The code falls back without them. |
 | New env vars required | **None.** One new **optional** variable: `KNOWN_DEVICE_GENERATION` (default empty). Leave it unset. Set or change it only to revoke every known-device marker without rotating `AUTH_SECRET`. |
 | Existing env vars the branch relies on | Unchanged: `AUTH_SECRET`, `DASHBOARD_PASSWORD`, `API_SECRET`, `ACCOUNTS_ENCRYPTION_KEY`, `CRON_SECRET`, the Shopee and Supabase variables. `FACT-V`: a diff of the `process.env.*` names shows only `KNOWN_DEVICE_GENERATION` as new. |
@@ -284,7 +331,8 @@ From CHECKPOINT ("Overnight branch 2026-12-08"):
 
 Added by this review:
 
-11. **Commit the round-3 working tree** before any merge, and do not ship `fe84853` without it.
+11. **Commit the round-4 working tree** (section 1.10) before any merge. Never ship `fe84853`
+    without `89bde64`.
 12. **After the deploy, open `/admin` on every device you use** (known-device marker, section 1.7).
     Keep the API_SECRET escape hatch somewhere you can reach.
 13. **Check the webhook function's maximum duration in Vercel** against the new worst-case token wait
@@ -294,28 +342,18 @@ Added by this review:
 
 ## 4. What is missing: unverified claims and untested paths
 
-- **Route handlers have no unit tests.** `npm test` covers only `lib/*.test.ts` and
-  `lib/code-source/*.test.ts`. The handlers below are untested end to end:
-  - `app/api/webhooks/shopee/route.ts` (disputed branch, `revokeCancelledOrder`, partial-delivery
-    log);
-  - `app/api/lookup/route.ts` (reservation order, 400 path, `refreshDeferred` 429);
-  - `app/api/auth/login/route.ts` (tier selection, marker minting);
-  - `app/api/auth/logout/route.ts`;
-  - `app/api/cron/follow-up/route.ts`;
-  - `proxy.ts` (marker re-issue).
-
-  The lib logic under them is tested. The wiring is not.
+- **Route handlers now have integration tests** (round 4, `lib/routes/*.test.ts`, section 1.10):
+  the webhook, lookup, login, logout, `proxy.ts` and the three cron routes. They are still the
+  real handlers against a fake database and a stubbed network, not a live run. Routes **not**
+  covered: the admin API routes (`app/api/admin/*`), the Shopee OAuth callback
+  (`app/api/shopee/callback`) and `app/api/health`.
 - **`app/page.tsx` retry behaviour** (working tree) has no test. Check it by hand after the deploy,
   and only on a TOTP order. A supplier order spends redemptions.
 - **No `FACT-V` that anything on this branch serves a real buyer.** Every claim in CHECKPOINT's
   overnight section is `FACT-S` (code read and unit tests), not a live run.
-- **CHECKPOINT drift:**
-  - the refresh cooldown is "60 s" in CHECKPOINT and 15 s in the code;
-  - "10 failures per IP and 100 globally" no longer describes the three-tier shared caps;
-  - CHECKPOINT does not mention the round-3 changes (sliding marker, logout clearing it, lease
-    release and takeover, the 25 s / 45 s / 30 s timings, `KNOWN_DEVICE_GENERATION`).
-
-  Update it when round 3 is committed.
+- **CHECKPOINT drift: fixed** at 01:50. CHECKPOINT now has the 15 s cooldown, the three-tier caps,
+  the sliding marker, `KNOWN_DEVICE_GENERATION`, the 45 s / 25 s / 30 s token timings, pre-claim
+  failure counting and the round-4 working tree.
 - **Behaviour after a rollback, `UNVERIFIED`:** how `206d5bc`'s `fulfillOrder()` handles an order
   that already has placeholder `order_games` lines.
 - **`get_message` paging** (owner action 7) and the return-refund status (owner action 9) are still

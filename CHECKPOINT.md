@@ -19,15 +19,19 @@ itself or the code — see "Doc drift fixed" below)
 **Nothing in this section is live.** `master` is at `206d5bc` (PR #5, 2026-12-05) and that is what
 production runs. This branch sits on top of it and has not been pushed to `master`, merged, or
 deployed; no migration was applied, no env var changed, no live Shopee/Steam/Supabase write and
-no buyer message was sent. Check `git log master..HEAD` for the exact commit list — it may include
-repair commits made after this section was written.
+no buyer message was sent. Seven commits (`git log 206d5bc..HEAD`: `eec5b59`, `5488bd3`,
+`fe84853`, `3fe165d`, `f9c05dd`, `89bde64` = round 3, `2bda751` = docs) **plus an uncommitted
+round-4 working tree** (9 modified files and the new `lib/routes/` folder, item 7 below). The
+deploy plan, risks and rollback for every change are in
+`docs/overnight-2026-12-08-deploy-checklist.md`.
 
 ### What changed on this branch
 
 1. **Buyer-site redesign** (`eec5b59`). Shared `SiteHeader` / `SiteFooter` / `Icons` components;
    new look for `/` (lookup), `/games`, `/terms` and `/tutorial`; phone-first layout; a step strip;
    the Guard code shown in a boxed display. The lookup form still has **one input, the order id**.
-2. **14 audit findings fixed** (`5488bd3`), each marked `finding 2026-12-08` in the code:
+2. **14 audit findings fixed** (`5488bd3`, hardened in `fe84853`), each marked
+   `finding 2026-12-08` in the code:
    - **Disputed orders get nothing.** `IN_CANCEL` / `TO_RETURN` are classed as disputed
      (`lib/shopee-order-status.ts`): the webhook ACKs, allocates no account and sends no password,
      and logs ACTION REQUIRED. A `CANCELLED` order now sets `orders.verified = false` on its
@@ -37,21 +41,65 @@ repair commits made after this section was written.
      delivered (`lib/order-delivery.ts`); the orders row + lines are repaired if a retry finds
      them half-written.
    - **Follow-up respects order status and a time budget.** No check-in during cancel/return
-     (`followUpStatusDecision()`), and no new row is claimed after 40 s so a killed run cannot
+     (`followUpStatusDecision()`); the order detail is read before the claim; no new row is
+     claimed after 20 s into the 60 s run (`FOLLOW_UP_RUN_BUDGET_MS`), so a killed run cannot
      leave a row looking sent.
-   - **Shopee token refresh race.** The single-use refresh token is now persisted safely
-     (`lib/shopee-token-refresh.ts`) instead of refresh-then-save with nothing in between.
    - **Lookup hardening.** Request body strictly typed (`lib/lookup-input.ts` — an array/number
      `orderId` used to skip the per-order bucket); attempts are reserved *before* the rate-limit
-     check so parallel bursts count each other; forced code refresh has a 60 s per-order cooldown
-     so a loop cannot drain a supplier order's redemptions.
-   - **Admin login throttling + session expiry.** `lib/login-throttle.ts` (10 failures per IP and
-     100 globally per 15 min, reusing `lookup_attempts`, no migration); the signed session
-     timestamp is now enforced server-side; new `POST /api/auth/logout`.
+     check so parallel bursts count each other; a forced code refresh on a **supplier** order is
+     claimed atomically (`lib/refresh-claim.ts`) with a **15 s** per-order cooldown
+     (`REFRESH_COOLDOWN_MS = 15_000`), answered with HTTP 429 `refreshDeferred`, so a loop cannot
+     drain a supplier order's redemptions. TOTP refreshes are never gated.
    - **Chat sweep**: one failed send stays with its conversation; the reply limit counts replies,
      not reads; paged reads with no huge id lists.
-3. **This doc pass** (CHECKPOINT.md + `docs/`): published identifiers moved to `local/`, and the
-   drift listed below corrected. No code touched.
+3. **Admin login throttle, session expiry, logout** (`5488bd3` → `fe84853` → `89bde64`):
+   - `lib/login-throttle.ts`, reusing `lookup_attempts` (no migration), 15-minute window, fails
+     open on a database error. **Per-IP cap 10 failures** (IPv6 counted per /64) on every caller.
+     Shared caps by tier: an ordinary caller shares `login:*`, **capped at 100**; a browser with
+     the known-device cookie shares `login:kd`, **capped at 20** (a spray cannot fill it, and a
+     stolen marker buys at most 20 guesses); a request with a valid `x-api-secret` has **no shared
+     cap** (the per-IP cap still applies). Escape hatch: `DELETE /api/admin/rate-limit?ip=login:*`
+     (or `login:kd`, `login:<ip>`) with `x-api-secret`.
+   - **Known-device cookie** (`steamshare_known_device`, path `/api/auth`, HttpOnly, Secure,
+     SameSite=Strict): **30 days, sliding** — minted on a successful login and **re-issued by
+     `proxy.ts` on every `GET /admin*` with a valid session**, so an owner who stays logged in
+     still gets one. Optional env var **`KNOWN_DEVICE_GENERATION`** (default empty; leave it
+     unset): change it to revoke every marker without rotating `AUTH_SECRET`.
+   - The signed session timestamp is enforced server-side (30 days, 5 min future skew). The deploy
+     does not log anyone out.
+   - New `POST /api/auth/logout` clears the session and the marker. **No page calls it yet** —
+     `/admin` has no Log out button (round 4 corrected the comments that said otherwise), so it is
+     not a usable shared-PC protection until one ships.
+4. **Shopee token refresh** (`5488bd3` → `fe84853` → `89bde64` → round 4,
+   `lib/shopee-token-refresh.ts`). The single-use refresh token is protected by a claim lease on
+   `shopee_auth.updated_at`: **lease 45 s** (`CLAIM_LEASE_MS`), **refresh timeout 25 s**
+   (`REFRESH_TIMEOUT_MS`), **waiter budget 30 s** (`LOSER_WAIT_MS`, 60 polls × 500 ms). A failed
+   claim or refresh releases the lease; a waiter re-reads on every poll and takes over once after
+   the lease lapses. Round 4: the claim time carries random microseconds (`uniqueClaimAt`) so two
+   same-millisecond claimers cannot release each other's lease; the release reports whether a row
+   matched and logs "lease released" or "nothing to release", and the "re-authorise" hint prints
+   only when a refresh was actually sent.
+5. **Follow-up pre-claim failures count** (`89bde64`). A failure before the claim records an
+   attempt (`recordPreClaimFailure`, only while `follow_up_sent_at` is null), so the 3-attempt cap
+   retires a row that can never succeed instead of retrying it every day.
+6. **CI and docs** (`3fe165d`, `f9c05dd`, `2bda751`). `npm test` / `npm run typecheck` scripts and a
+   pull-request test workflow (`.github/workflows/test.yml`, Node 24); published identifiers moved
+   to `local/`; doc drift fixed (below); the deploy checklist. `app/page.tsx` (`89bde64`): "Try
+   again" after a `refreshDeferred` re-requests a forced refresh instead of the cached code.
+7. **Round 4 — UNCOMMITTED working tree** (must be committed and re-reviewed before merge):
+   - **Route integration tests**, new folder `lib/routes/`: `webhook-shopee.test.ts`,
+     `lookup.test.ts`, `auth.test.ts` (login, logout, `proxy.ts`), `crons.test.ts` (follow-up,
+     chat-sweep, boost) — 113 tests that call the real route handlers with fetch stubbed and the
+     in-memory `lib/testing/fake-supabase.ts`, via a `node:module` resolve hook (needs Node ≥ 22.15).
+     Added to the `npm test` glob. `npm test` **527/527 pass**, `npm run typecheck` clean
+     (`FACT-V` 2026-12-08 01:47 +07:00).
+   - **Webhook** no longer throws (500) on an unsigned body of JSON `null` or a non-string
+     `data.ordersn`; the body is used only if it is a plain object and ordersn only if a string.
+   - **Lookup code phase** leaves `password` out when the caller pins a username different from the
+     stored account's, so a username and password that do not belong together are never paired.
+   - **Chat sweep send**: a non-2xx answer is never counted as sent; a 5xx is reported as "delivery
+     unknown, not retried".
+   - Token-refresh lease fixes (item 4) and the logout comment corrections (item 3).
 
 ### OWNER ACTIONS (Chaison — none of these can be done by an agent)
 
@@ -69,7 +117,7 @@ repair commits made after this section was written.
    relative to the code: the code falls back when the columns are missing, it just records no
    supplier diagnostics (0015) and no per-line price (0016) until applied.
 5. **Confirm `DASHBOARD_PASSWORD` has real entropy** (long, random). It was recorded as a
-   placeholder for months; the new login throttle slows guessing but does not replace a strong
+   placeholder for months; the login throttle slows guessing but does not replace a strong
    password.
 6. **Chat sweep schedule.** `.github/workflows/chat-sweep.yml` asks for every 15 minutes but GitHub
    has actually fired it roughly every 5–26 h — longer than the ~12 h reply window. Check the
@@ -83,7 +131,16 @@ repair commits made after this section was written.
 9. **Confirm which Shopee status a completed return-refund ends in.** Access is revoked only on
    `CANCELLED`; `TO_RETURN` blocks *new* delivery but does not revoke an already-delivered order.
    If a return-refund finishes in a status other than `CANCELLED`, that buyer keeps access.
-10. Then review and merge this branch, and run `/ss-verify-live` after the deploy.
+10. **Commit the round-4 working tree** (item 7 above) and re-review it before any merge.
+11. **Check the Vercel function max duration for the webhook.** `app/api/webhooks/shopee/route.ts`
+    sets no `maxDuration`; a webhook that hits an expired token can now wait 30 s and then refresh
+    for up to 25 s. If the project default is the old 10 s Hobby limit, set `maxDuration` (or the
+    project setting) high enough before deploy.
+12. **After the deploy, open `/admin` once on each device you use**, so `proxy.ts` issues the
+    known-device cookie there; on your main device also log in fresh once. Keep the
+    `API_SECRET` escape hatch somewhere you can reach.
+13. **Decide on a Log out button** in `app/admin/page.tsx` (the route exists, nothing calls it).
+14. Then review and merge this branch, and run `/ss-verify-live` after the deploy.
 
 ### Doc drift fixed in this pass
 
