@@ -1,8 +1,14 @@
-# Order Fulfillment SOP (Local-Verification Mode)
+# Order Fulfillment SOP
 
-Steamshare doesn't have live Shopee API integration yet (`lib/shopee.ts` is in local-verification mode — see README "Known Risks #4"). Every sale needs a manual link before the buyer's first lookup will work. This is that procedure.
+> **Updated 2026-12-08 (doc drift).** Shopee orders have fulfilled themselves since **2026-09-05**:
+> push webhook → allocation → `orders` + `order_games` rows → delivery chat message → auto-ship
+> (see `CHECKPOINT.md` "Automated Shopee fulfilment"). The manual checklist below is now only for
+> orders a human creates by hand in `/admin` (e.g. a replacement, or a sale outside the pipeline).
+> The buyer lookup takes the **order id only** — there has been no username / buyer-id input since
+> 2026-09-06. Placeholders like `<test-order-1>` / `<steam-acct-4>` replace real values that used to
+> be printed here; the key is `local/PUBLISHED-IDS-MOVED-2026-12-08.md` (gitignored) — see local/.
 
-## Per-sale checklist
+## Manual order checklist (exceptions only — normal Shopee orders are automated)
 
 1. **Check Shopee Seller Center → Orders** for new paid orders on a Steamshare listing.
 2. **Note the Order ID and Buyer ID** from the order details.
@@ -10,7 +16,7 @@ Steamshare doesn't have live Shopee API integration yet (`lib/shopee.ts` is in l
    - `/admin` → Steam Accounts: is there an account with that game already linked (Games section + the account/game link)?
    - If not, onboard the account first (Add Account form — encrypts password + Guard secret automatically) and link it to the game.
 4. **Create the order link**: `/admin` → Orders tab → enter Shopee Order ID + Buyer ID, select the linked account/game, leave "verified" checked, submit.
-5. **Buyer can now look up their code** at the public lookup page using the same Order ID + Buyer ID they used at checkout.
+5. **Buyer can now look up their code** at the public lookup page by entering the **Order ID** alone (the Buyer ID is stored on the row but the page does not ask for it).
 
 ## The two post-delivery messages — what each one is for
 
@@ -20,16 +26,24 @@ and they split the ask between them. Do not merge them and do not move an ask ac
 | # | When | Function | Asks for | Kill switch |
 |---|---|---|---|---|
 | 1 | **Immediately**, in the same webhook request | `buildReceiptNudgeMessage()` (`lib/fulfillment.ts`) | **"Order Received" + ⭐⭐⭐⭐⭐** | `SHOPEE_RECEIPT_NUDGE` — **defaults ON** |
-| 2 | **~72 h later**, nightly cron, **only if the buyer has not reviewed** | `buildFollowUpMessage()` (`lib/follow-up.ts`) | **check-in first**, then "Order Received" + "a rating" (no star count) | `SHOPEE_FOLLOW_UP` — defaults off |
+| 2 | **~72 h later**, nightly cron, **only if the buyer has not reviewed**, and only while the order is SHIPPED / TO_CONFIRM_RECEIVE / COMPLETED | `buildFollowUpMessage()` (`lib/follow-up.ts`) | **check-in first**, then "Order Received" + "a rating" (no star count) | `SHOPEE_FOLLOW_UP` — off unless exactly `true` in code; **ON in production** |
 
-## ✅ 2026-12-05: BOTH MAY BE ON — Chaison reopened the follow-up
+So the **star** ask is message 1 (immediate); message 2 is a softer check-in three days later that
+names no star count. Not the other way round.
+
+## ✅ 2026-12-05: BOTH ARE ON — Chaison reopened the follow-up
 
 Only 4 of the last 28 orders (14%) left a review with message 1 as the only ask. Chaison approved
 a reworded message 2: sent 72 h after delivery, **skipped for any order that already has a Shopee
 review** (`lib/shopee-reviews.ts` reads `v2.product.get_comment`, which carries `order_sn`), opening
 with "is the game running OK?", and asking for "a rating" without stars. It no longer repeats
-message 1, so the rule below is **superseded**. To turn it on: set `SHOPEE_FOLLOW_UP=true` in Vercel
-production **and redeploy** (env-baking trap), then confirm `"enabled": true` with `?limit=1`.
+message 1, so the rule below is **superseded**. It is on in production (`SHOPEE_FOLLOW_UP=true`);
+confirm any time with `?limit=1` → `"enabled": true`. To flip it, change the Vercel production value
+**and redeploy** (env-baking trap).
+
+**Since 2026-12-08 (overnight branch, not deployed):** message 2 is never sent while the order is
+`IN_CANCEL` / `TO_RETURN` / `CANCELLED` (latched as done), is held while the order is not yet shipped,
+and a run stops claiming new rows after 40 s so a killed run cannot leave a row looking sent.
 
 ## ~~🔴 THESE TWO MUST NOT BOTH BE ON~~ — superseded 2026-12-05, kept for history
 
@@ -61,7 +75,9 @@ switch.
 **Neither message may ever carry a voucher, discount or gift** — see
 `docs/promotions-and-bundles.md` § 6a. This binds harder now that message 1 carries the star ask:
 a voucher in that text is money offered in the same breath as a rating request. Tests in
-`lib/fulfillment.test.ts` and `lib/follow-up.test.ts` fail the build if one appears.
+`lib/fulfillment.test.ts` and `lib/follow-up.test.ts` fail if one appears. **They do not run in
+`next build` or the Vercel deploy** — run them by hand (`node --env-file=.env.local --test --experimental-strip-types lib/*.test.ts lib/code-source/*.test.ts`)
+before pushing; a failing test does not stop a push to `master` from going live.
 
 ## Message 1 — the receipt nudge (automated, 2026-09-08)
 
@@ -131,8 +147,9 @@ the per-game sends are themselves latched on `order_games.delivered_at` — so a
 delivers nothing, returns 0, and the nudge is skipped. The delivery latch does double duty.
 
 **What that costs:** if the serverless instance dies between the last delivery message and the
-nudge, that order's nudge is lost for good — there is no retry list. Accepted, because the 24 h
-follow-up makes the same request on its own latch, so a lost nudge costs the buyer nothing. The
+nudge, that order's nudge is lost for good — there is no retry list. Accepted, because the 72 h
+follow-up (message 2) still asks for "Order Received" and a rating on its own latch — without the
+star count, and only if the buyer has not reviewed — so a lost nudge costs little. The
 alternative was an `orders.receipt_nudge_sent_at` column, and with the DB password stale that is a
 migration only Chaison can apply by hand — it would have left the feature dark until he did.
 
@@ -182,13 +199,17 @@ carries the star ask.
 ### How the automated send works
 
 ```
-delivered_at set by the webhook
+order_games.delivered_at set by the webhook (per game line; orders.delivered_at is NOT written after 0014)
   → nightly cron GETs /api/cron/follow-up (Vercel cron, Authorization: Bearer $CRON_SECRET)
-  → orders where source='shopee_push' AND follow_up_sent_at is null
-      AND delivered_at between (now-25d) and (now-24h) AND follow_up_attempts < 3
-  → claim follow_up_sent_at  → get_order_detail for buyer_user_id → chat send
+  → orders where source='shopee_push' AND follow_up_sent_at is null AND follow_up_attempts < 3
+  → delivery read from order_games: EVERY line delivered, last delivery between (now-25d) and (now-72h)
+  → skip (latch as done) if the order already has a Shopee review
+  → claim follow_up_sent_at  → get_order_detail (buyer_user_id + status gate) → chat send
   → keep the latch on success or an ambiguous failure; release it on a proven one
 ```
+
+Constants: `FOLLOW_UP_DELAY_HOURS = 72`, `FOLLOW_UP_MAX_AGE_DAYS = 25`, `MAX_FOLLOW_UP_ATTEMPTS = 3`
+(`lib/follow-up.ts`). The 24 h figure in older notes is the retired 2026-09 version.
 
 Code: `lib/follow-up.ts` (message + sweep), `app/api/cron/follow-up/route.ts` (auth + kill switch),
 `vercel.json` (the schedule), migration `0009_orders_follow_up.sql` (the columns).
@@ -213,7 +234,14 @@ Code: `lib/follow-up.ts` (message + sweep), `app/api/cron/follow-up/route.ts` (a
 - Manual (`source = 'manual'`) orders are skipped entirely. The admin who created that row owns
   communication with that buyer; use the copy above by hand if you want to ask them.
 
-## Test order IDs — naming convention (standing rule, 2026-08-26)
+## Test order IDs — naming convention (standing rule, 2026-08-26 — RETIRE IT)
+
+> ⚠️ **2026-12-08: this convention is a security hole and should be replaced.** Since 2026-09-06
+> `/api/lookup` resolves an order id **alone** to that account's password and live Guard code, so a
+> test order id that can be guessed from a username is a working credential, and this repo is
+> public. The real ids and usernames below were replaced with placeholders; git history still holds
+> them. Owner actions (rotate passwords, un-verify the test orders, new non-derivable convention)
+> are listed at the top of `CHECKPOINT.md`.
 
 Every account gets a **test order** seeded alongside it, so the account can be verified end-to-end
 against production before it is ever sold. The order id is derived from the username so it is
@@ -225,18 +253,18 @@ Letters only — skip digits, underscores and other punctuation when counting th
 
 | Username | Test order id |
 |---|---|
-| `gscal1` | `gsc123` |
-| `dubust22` | `dub123` |
-| `ss_schedule11` | `sss123` (underscore skipped) |
-| `ssp266` | `ssp123` |
-| `ghjjK458` | `ghj123` |
-| `Fishy790` | `fis123` |
+| `<steam-acct-1>` | `<test-order-3>` |
+| `<steam-acct-2>` | `<test-order-2>` |
+| `<steam-acct-3>` | `<test-order-4>` (underscore skipped) |
+| `<steam-acct-4>` | `<test-order-1>` |
+| `<steam-acct-5>` | `<test-order-5>` |
+| `<steam-acct-6>` | `<test-order-6>` |
 
 Seed these with `scripts/seed-fleet.mjs`, which reads the local (never-committed) fleet file and
 takes the Guard `shared_secret` from the SDA `.maFile`. It is idempotent — safe to re-run.
 
 **Verification after seeding** — a build check is not enough, do all three against production:
-1. Lookup returns a code for each test order id + its username.
+1. Lookup returns a code for each test order id (order id only — the username is returned, not asked for).
 2. The returned password matches the tracker (proves the encrypt/decrypt round-trip and that the
    right `ACCOUNTS_ENCRYPTION_KEY` was used — this has silently broken before).
 3. Two lookups ~35s apart return **different** codes (proves live TOTP, not a cached value).
@@ -244,9 +272,10 @@ takes the Guard `shared_secret` from the SDA `.maFile`. It is idempotent — saf
 > **One order id must map to exactly one row.** `verifyShopeeOrder()` queries on `shopee_order_id`
 > alone with `.maybeSingle()`, which **errors** when two rows share an order id — so a duplicate
 > makes the lookup 404 for *everyone* on that id, not just the newer buyer. This actually happened on
-> 2026-08-26 (`ssp123` existed twice with different `shopee_buyer_id`s; the older row was renamed to
-> `ssp123-legacy` to resolve it). The table's unique constraint is on
+> 2026-08-26 (`<test-order-1>` existed twice with different `shopee_buyer_id`s; the older row was renamed to
+> `<test-order-1>-legacy` to resolve it). The table's unique constraint is on
 > `(shopee_order_id, shopee_buyer_id)`, which does **not** prevent this. See the known-gaps section.
+> *(Resolved 2026-09-05: migration 0005 added a unique index on `shopee_order_id` alone.)*
 
 ## When something goes wrong
 
@@ -259,6 +288,9 @@ takes the Guard `shared_secret` from the SDA `.maFile`. It is idempotent — saf
 
 ## Not yet handled (known gaps)
 
-- No live Shopee order verification — this whole doc exists *because* of that gap. Closing it (Shopee Open API integration) removes step 2-4 entirely.
-- No rate-limiting on the lookup endpoint.
+- ~~No live Shopee order verification~~ — closed 2026-09-05: Shopee orders are verified and
+  fulfilled by the push webhook. The manual checklist above is for exceptions only.
+- ~~No rate-limiting on the lookup endpoint~~ — live (migrations 0003–0004; per-order 20 weighted / 15 min,
+  per-IP 300 / 15 min, failures weighted 3×; see `CHECKPOINT.md`). The overnight branch of
+  2026-12-08 (not deployed) also reserves each attempt before the check so parallel bursts count.
 - No automated ban detection — you find out when a buyer complains or you happen to check.

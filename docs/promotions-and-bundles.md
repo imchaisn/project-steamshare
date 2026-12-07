@@ -483,20 +483,27 @@ made conditional on a review, this becomes the gated design under a different na
 Two automated chat messages already run this funnel, and they are the fallback if Chat Broadcast
 turns out to be unavailable:
 
+*(Corrected 2026-12-08 — this table used to describe the two messages the wrong way round, with
+the retired 24 h delay. Source of truth: `docs/order-fulfillment-sop.md` and the code.)*
+
 | When | Message | Asks for |
 |---|---|---|
-| Immediately after auto-delivery | `buildReceiptNudgeMessage()` — `lib/fulfillment.ts` | **"Order Received"** only. Built 2026-09-08 |
-| ~24 h after delivery | `buildFollowUpMessage()` — `lib/follow-up.ts` | **"Order Received" + ⭐⭐⭐⭐⭐**, in EN and BM |
+| Immediately after auto-delivery | `buildReceiptNudgeMessage()` — `lib/fulfillment.ts` | **"Order Received" + ⭐⭐⭐⭐⭐**, in EN and BM, conditional on "once you've logged in and the game is working". Built 2026-09-08 |
+| ~72 h after delivery, **only if the buyer has not reviewed** (since 2026-12-05) | `buildFollowUpMessage()` — `lib/follow-up.ts` | A check-in ("is the game running OK?"), then "Order Received" + **"a rating"** with no star count |
 
 **Both are deliberately free of any inducement, and both are tested to stay that way** — the
-`nudge: offers nothing in exchange for anything` and `offers nothing in exchange for the rating`
-tests fail the build if a voucher, discount, rebate or gift word appears in either. Do not "improve"
-either message by attaching the § 6 voucher to it: a voucher in the same message as a star request
-is the gated design again, and it is the one place it could be introduced by accident.
+`nudge: offers nothing in exchange for the rating` (`lib/fulfillment.test.ts`) and
+`offers nothing in exchange for the rating` (`lib/follow-up.test.ts`) tests fail if a voucher,
+discount, rebate or gift word appears in either. **Those tests do not run in `next build` or the
+Vercel deploy** — they only protect anything if someone runs them before pushing to `master`.
+Do not "improve" either message by attaching the § 6 voucher to it: a voucher in the same message
+as a star request is the gated design again, and it is the one place it could be introduced by
+accident.
 
-Note the ordering that makes this safe: the nudge asks for the button and **never** mentions stars;
-the follow-up asks for stars a day later and **never** mentions the voucher. The voucher reaches
-buyers through the broadcast, which is a separate message on a separate day.
+Note the ordering that makes this safe: the star ask is in the nudge, which **never** mentions a
+voucher; the follow-up three days later asks for "a rating" with no stars and **never** mentions the
+voucher either. The voucher reaches buyers through the broadcast, which is a separate message on a
+separate day.
 
 ---
 

@@ -4,7 +4,100 @@
 `PROJECT-LOG.md` (Personal Assistant workspace). Operational docs: `docs/order-fulfillment-sop.md`,
 `docs/steam-account-onboarding-runbook.md`, `docs/family-view-lockdown.md`, `docs/policies.md`.*
 
-**Last updated:** 2026-09-06
+**Last updated:** 2026-12-08 (overnight doc pass on branch `claude/credit-spend-automation-deadline-dced34`;
+the body below was last fully revised 2026-09-07 and is corrected only where it contradicted
+itself or the code — see "Doc drift fixed" below)
+
+> **Placeholders like `<test-order-1>`, `<steam-acct-4>`, `<buyer-order-2>` and
+> `<supplier-order-1>`** replace real order ids and Steam usernames that used to be printed in
+> this public file. The key is `local/PUBLISHED-IDS-MOVED-2026-12-08.md` (gitignored) — see local/.
+
+---
+
+## Overnight branch 2026-12-08 (claude/credit-spend-automation-deadline-dced34) — NOT deployed
+
+**Nothing in this section is live.** `master` is at `206d5bc` (PR #5, 2026-12-05) and that is what
+production runs. This branch sits on top of it and has not been pushed to `master`, merged, or
+deployed; no migration was applied, no env var changed, no live Shopee/Steam/Supabase write and
+no buyer message was sent. Check `git log master..HEAD` for the exact commit list — it may include
+repair commits made after this section was written.
+
+### What changed on this branch
+
+1. **Buyer-site redesign** (`eec5b59`). Shared `SiteHeader` / `SiteFooter` / `Icons` components;
+   new look for `/` (lookup), `/games`, `/terms` and `/tutorial`; phone-first layout; a step strip;
+   the Guard code shown in a boxed display. The lookup form still has **one input, the order id**.
+2. **14 audit findings fixed** (`5488bd3`), each marked `finding 2026-12-08` in the code:
+   - **Disputed orders get nothing.** `IN_CANCEL` / `TO_RETURN` are classed as disputed
+     (`lib/shopee-order-status.ts`): the webhook ACKs, allocates no account and sends no password,
+     and logs ACTION REQUIRED. A `CANCELLED` order now sets `orders.verified = false` on its
+     automated row, so a refunded buyer stops getting credentials at `/api/lookup`.
+   - **Partial delivery is visible.** `fulfillOrder()` writes a placeholder `order_games` line for
+     every item it could not serve, so a buyer missing one game of two no longer reads as fully
+     delivered (`lib/order-delivery.ts`); the orders row + lines are repaired if a retry finds
+     them half-written.
+   - **Follow-up respects order status and a time budget.** No check-in during cancel/return
+     (`followUpStatusDecision()`), and no new row is claimed after 40 s so a killed run cannot
+     leave a row looking sent.
+   - **Shopee token refresh race.** The single-use refresh token is now persisted safely
+     (`lib/shopee-token-refresh.ts`) instead of refresh-then-save with nothing in between.
+   - **Lookup hardening.** Request body strictly typed (`lib/lookup-input.ts` — an array/number
+     `orderId` used to skip the per-order bucket); attempts are reserved *before* the rate-limit
+     check so parallel bursts count each other; forced code refresh has a 60 s per-order cooldown
+     so a loop cannot drain a supplier order's redemptions.
+   - **Admin login throttling + session expiry.** `lib/login-throttle.ts` (10 failures per IP and
+     100 globally per 15 min, reusing `lookup_attempts`, no migration); the signed session
+     timestamp is now enforced server-side; new `POST /api/auth/logout`.
+   - **Chat sweep**: one failed send stays with its conversation; the reply limit counts replies,
+     not reads; paged reads with no huge id lists.
+3. **This doc pass** (CHECKPOINT.md + `docs/`): published identifiers moved to `local/`, and the
+   drift listed below corrected. No code touched.
+
+### OWNER ACTIONS (Chaison — none of these can be done by an agent)
+
+1. **Rotate the passwords of every account whose username was published here**, and treat them as
+   compromised until then. Git history still holds every redacted username and order id — removing
+   them from the working tree revokes nothing. Remember a rotation invalidates every delivery
+   message already sent for that account (see "The delivery message").
+2. **Un-verify or delete the test orders** (`<test-order-1>` … `<test-order-10>` in the key) — an
+   order id alone is a working credential at `/api/lookup`. Then pick a test-order convention that
+   cannot be derived from a username.
+3. **Consider making the repo private** (it is public only because Vercel Hobby needs that for git
+   deploys).
+4. **Apply migrations 0015 and 0016** in the Supabase SQL editor (written, in
+   `scripts/run-migrations.mjs`'s list, NOT applied in production). Both are safe in either order
+   relative to the code: the code falls back when the columns are missing, it just records no
+   supplier diagnostics (0015) and no per-line price (0016) until applied.
+5. **Confirm `DASHBOARD_PASSWORD` has real entropy** (long, random). It was recorded as a
+   placeholder for months; the new login throttle slows guessing but does not replace a strong
+   password.
+6. **Chat sweep schedule.** `.github/workflows/chat-sweep.yml` asks for every 15 minutes but GitHub
+   has actually fired it roughly every 5–26 h — longer than the ~12 h reply window. Check the
+   Actions run history; decide whether that is acceptable or needs a different scheduler.
+7. **Check Shopee `get_message`'s default and maximum `page_size`.** `lib/chat-sweep.ts` calls it
+   with no `page_size`, so the loop guard and the "already asked for stars" scan see only the
+   first page of a thread; a long thread could hide an earlier ask.
+8. **Decide the wording calls:** "forever" in `/tutorial` ("runs offline forever on that PC") sits
+   close to the no-lifetime-guarantee claim rule; and the "Co-op …" genre labels in
+   `lib/catalogue.ts` (How to Fish, Tribes of Midgard) sit against the no-co-op-claims rule.
+9. **Confirm which Shopee status a completed return-refund ends in.** Access is revoked only on
+   `CANCELLED`; `TO_RETURN` blocks *new* delivery but does not revoke an already-delivered order.
+   If a return-refund finishes in a status other than `CANCELLED`, that buyer keeps access.
+10. Then review and merge this branch, and run `/ss-verify-live` after the deploy.
+
+### Doc drift fixed in this pass
+
+- Status table below: 0014 is **applied (2026-09-07)**, not "written, not applied"; the
+  post-delivery follow-up is **ON** (72 h, unreviewed orders only, since 2026-12-05), not "OFF";
+  buyer lookup is **order id only**; 0015/0016 added as written-not-applied.
+- `docs/order-fulfillment-sop.md`, `docs/promotions-and-bundles.md`: the two review-ask messages
+  were described backwards / with the retired 24 h delay; the SOP's sweep SQL still said 24 h; and
+  "tests fail the build" was false — tests do not run in `next build` or the Vercel deploy.
+- `docs/chat-response-playbook.md`, `docs/shopee-first-chat-delivery.md`,
+  `docs/shopee-listings.md`, `docs/new-website-onboarding-runbook.md`: live features described as
+  undeployed, manual, or pre-0014, and lookup steps that still asked for a username.
+- This file: the supplier-code heading said OFF (it is live), 0010 said not applied (applied
+  2026-09-06), and Open items 0 / 0b now note what the overnight branch changed.
 
 ---
 
@@ -15,7 +108,7 @@ Two things are true as of 2026-09-05:
 1. `gameshare.space` still serves rotating Steam Guard codes to buyer lookups, unchanged.
 2. **A paid Shopee order now becomes an `orders` row and a delivered chat message with no
    human involvement.** Proven end-to-end on a real order the same day
-   (a live Euro Truck Simulator 2 order, allocated to `dubust22`, delivered 07:24:12Z).
+   (a live Euro Truck Simulator 2 order, allocated to `<steam-acct-2>`, delivered 07:24:12Z).
 
 See "Automated Shopee fulfilment" below for how it works and how to turn it off.
 
@@ -24,7 +117,7 @@ See "Automated Shopee fulfilment" below for how it works and how to turn it off.
 ```
 POST https://www.gameshare.space/api/lookup
 {"orderId":"T123"}
-→ 200 {"username":"ssp266","password":"<redacted>","code":"<5-char Guard code>"}
+→ 200 {"username":"<steam-acct-4>","password":"<redacted>","code":"<5-char Guard code>"}
 ```
 
 **The username-match check is GONE.** Until 2026-09-06 a supplied username had to match
@@ -44,19 +137,20 @@ input to probe.
 ### What's built
 | Piece | State |
 |---|---|
-| Buyer lookup (order id + Steam username) | Live. Copy-to-clipboard modal — button reads **Copy** → **Copied!** before dismissing |
+| Buyer lookup (**order id only** — no username input since 2026-09-06) | Live. Credentials phase, then a separate Get Code phase; copy buttons. Redesigned on the overnight branch (not deployed) |
 | Admin panel | Accounts, games, account↔game linking, Orders tab, status control (active/banned/recovering), recovery-email fields, code access log |
 | Encryption | AES-256-GCM at rest for password + Guard `shared_secret`; decrypt only server-side |
 | Rate limiting | **Live and verified.** Per-order 20 weighted/15min (primary), per-IP 300 weighted/15min (backstop), failed attempts weighted 3×. Fails open on DB error |
 | Public `/terms` | Live, linked from lookup footer. Support = Shopee chat |
 | Branding | GameShare "Loop Controller" logo (site + favicon + `brand/` exports), violet/magenta theme |
-| Database | Supabase, migrations 0001–0008 **all applied** (0005–0008 landed 2026-09-05). migrations 0009–0013 applied 2026-09-06 (follow-up, auto-ship, code source, supplier mapping, supplier log). **0014 (order_games) WRITTEN, NOT APPLIED** — see "Multi-game orders" below |
+| Database | Supabase, migrations 0001–0008 **all applied** (0005–0008 landed 2026-09-05). migrations 0009–0013 applied 2026-09-06 (follow-up, auto-ship, code source, supplier mapping, supplier log). **0014 (order_games) APPLIED 2026-09-07** (`FACT-V`, see "Multi-game orders" below). **0015 (supplier_code_log diagnostics) and 0016 (order_games pricing) WRITTEN, NOT APPLIED in production** — code falls back without them; see OWNER ACTIONS |
 | Deploy | Auto-deploys on every push to `master`. Repo public (required for Vercel Hobby git deploys) |
 | **Shopee auto-fulfilment** | **LIVE.** Push webhook → order detail → listing mapping → account allocation → `orders` row → Shopee chat message. Kill switch `SHOPEE_AUTO_FULFILL` |
 | Shopee Open API | Live app, partner id `2043838`, category *Seller In House System*. Shop authorized, token stored AES-encrypted in `shopee_auth`, auto-refreshes |
 | Shopee Seller Chat | Working. `/api/v2/sellerchat/send_message`, addressed by `buyer_user_id` from the order detail |
-| **Post-delivery follow-up** | **Code shipped, OFF.** Nightly cron asks the buyer to press Order Received + rate. Needs migration 0009 + `CRON_SECRET` + `SHOPEE_FOLLOW_UP=true` |
-| **Auto-ship on Shopee’s side** | **LIVE 2026-09-06.** Migration 0010 applied, `SHOPEE_AUTO_SHIP=true` baked in. `ship_order` with `tracking_number`=order_sn CONFIRMED on a real order (`260906ATWBXXSC`). Next paid order ships itself |
+| **Post-delivery follow-up** | **ON.** Migration 0009 applied 2026-09-06, `CRON_SECRET` + `SHOPEE_FOLLOW_UP=true` in production. Since 2026-12-05 (PR #5): nightly cron sends a check-in **72 h** after delivery, **only to buyers with no Shopee review** on the order, asking for "Order Received" + "a rating" (no star count). The immediate receipt nudge carries the ⭐⭐⭐⭐⭐ ask. Details: `docs/order-fulfillment-sop.md` |
+| **Shopee chat sweep** | **Deployed** (on `master` since 2026-09-13, list-direction fix 2026-12-05). `.github/workflows/chat-sweep.yml` → `/api/cron/chat-sweep`; templates by default, Claude-written replies only if `SHOPEE_CHAT_AI=true` in Vercel. Scheduled runs really fire every ~5–26 h, not every 15 min |
+| **Auto-ship on Shopee’s side** | **LIVE 2026-09-06.** Migration 0010 applied, `SHOPEE_AUTO_SHIP=true` baked in. `ship_order` with `tracking_number`=order_sn CONFIRMED on a real order (`<buyer-order-2>`). Next paid order ships itself |
 | **Codes from our other websites** | **LIVE.** `SUPPLIER_CODE_SOURCE=true` confirmed set in Vercel production (`FACT-V` 2026-09-06 — see below), migrations 0011–0013 all applied. A real code has been fetched end to end through the real buyer-facing lookup, not just the adapter in isolation. **Redemptions per order are capped (~5-6)** — see below |
 
 ### ✅ Multi-game orders — FULLY LIVE 2026-09-07
@@ -71,14 +165,14 @@ against production immediately after:
 - **Per-game routing is real, not cosmetic.** Get Code on card 1 and card 2
   returned DIFFERENT 5-character codes with DIFFERENT game titles — proving each
   card resolves its own account rather than repeating the first.
-- **No regression:** `ssp123 dub123 gsc123 sss123 ghj123 fis123 int123 thr123 sek123`
-  all still return their one card. (`gho123` correctly reports unavailable —
-  `xiv7s7552` is `recovering`, see `NEEDS-RESET.md`. Not a regression.)
+- **No regression:** `<test-order-1> <test-order-2> <test-order-3> <test-order-4> <test-order-5> <test-order-6> <test-order-7> <test-order-8> <test-order-9>`
+  all still return their one card. (`<test-order-10>` correctly reports unavailable —
+  `<steam-acct-9>` is `recovering`, see `NEEDS-RESET.md`. Not a regression.)
 - **Reconciliation now sees game lines:** `scripts/reconcile-shopee-orders.mjs`
   reports "every paid order has an orders row and a game line for every game bought".
 
 Only the two TOTP cards were code-tested. The two supplier cards were deliberately
-NOT exercised — they share `thr123`/`sek123`'s ~5-6 redemption budget.
+NOT exercised — they share `<test-order-8>`/`<test-order-9>`'s ~5-6 redemption budget.
 
 **✅ REMAINING CLEANUP: delete `lib/order-games-compat.ts`** and the four imports
 flagged `PRE-0014 FALLBACK` (`lib/shopee.ts`, `lib/fulfillment.ts`,
@@ -100,7 +194,7 @@ status was `created`, so nothing anywhere reported a problem — not the logs, n
 not Shopee, which was marked Shipped and asked the buyer to rate it.
 
 Reworked 2026-09-06. `orders` stays ONE row per Shopee order (migration 0005's
-unique index is untouched — relaxing it is what caused the ssp123 outage) and the
+unique index is untouched — relaxing it is what caused the `<test-order-1>` outage) and the
 games hang off it in a new `order_games` table.
 
 **Chaison's calls:** deliver what maps and flag the rest (still ACK, still
@@ -116,9 +210,9 @@ Design: `docs/superpowers/specs/2026-09-06-multi-game-orders-design.md`.
 - `order_games` **confirmed absent** — `GET /rest/v1/order_games` returns
   `PGRST205 "Could not find the table 'public.order_games' in the schema cache"`.
 - **All six test orders still serve** through the pre-0014 fallback:
-  `ssp123`, `dub123`, `gsc123`, `sss123`, `int123`, `thr123` each return one game
+  `<test-order-1>`, `<test-order-2>`, `<test-order-3>`, `<test-order-4>`, `<test-order-7>`, `<test-order-8>` each return one game
   with credentials — and now with the game TITLE, which is new and buyer-visible.
-- **Live rotating codes still work**: two `phase:"code"` calls on `dub123` 35 s apart
+- **Live rotating codes still work**: two `phase:"code"` calls on `<test-order-2>` 35 s apart
   returned two DIFFERENT 5-character codes (live TOTP, not cached).
 - `/api/health` → 200.
 
@@ -351,7 +445,7 @@ Into the Dead rows corrected (at 0 they miss `lib/catalogue.ts` and render as "a
 Black Myth: Wukong's six accounts share ONE supplier order id, so they share one redemption cap
 rather than multiplying it. Do not raise these to 99999 to match Part 1.
 
-**They cannot be published until the supplier code path is deployed** (`master` pushed,
+*(Superseded: the supplier path went live and these were published 2026-09-06 — see "SUPPLIER CATALOGUE IS LIVE".)* **They cannot be published until the supplier code path is deployed** (`master` pushed,
 `SUPPLIER_CODE_SOURCE=true` in Vercel production, then a REDEPLOY). Until then a buyer would pay
 and hit a lookup that cannot serve them.
 
@@ -450,9 +544,17 @@ delivery message already sent for it**, so plan a rotation as a re-messaging exe
 one-line DB update. Tests pin the allowed credential surface to exactly Order ID, Username and
 Password, and still forbid any Steam Guard code.
 
-### The follow-up message — SHIPPED, but OFF until two manual steps are done
+### The follow-up message — ON (72 h check-in, unreviewed orders only, since 2026-12-05)
 
-A second message, sent ~24h after delivery, asking the buyer to press "Order Received" and leave a
+> **Current behaviour (2026-12-05, PR #5):** the follow-up goes out **72 h** after delivery, is
+> **skipped for any order that already has a Shopee review**, opens with "is the game running OK?",
+> and asks for "Order Received" + "a rating" with **no star count**. The ⭐⭐⭐⭐⭐ ask lives in the
+> immediate receipt nudge (`buildReceiptNudgeMessage()`, `lib/fulfillment.ts`). From 2026-12-05
+> delivery is read from `order_games` (before that, the sweep read `orders.delivered_at`, which
+> nothing writes after 0014, and so found no orders). The 2026-09 text below describes the original
+> 24 h version and is kept for the latch/window reasoning, which still holds.
+
+A second message, originally sent ~24h after delivery (now 72 h), asking the buyer to press "Order Received" and leave a
 rating. Copy chosen by Chaison on 2026-09-05; wording, ops table and reasoning live in
 `docs/order-fulfillment-sop.md`. Built by `buildFollowUpMessage()` + `sendPendingFollowUps()` in
 `lib/follow-up.ts`, exposed at `/api/cron/follow-up`, scheduled by `vercel.json` at `0 4 * * *` UTC
@@ -474,8 +576,8 @@ the route authenticates the cron.
 `FACT-V` 2026-09-06: `GET /api/cron/follow-up?limit=1` with `x-api-secret` →
 `{"ok":true,"enabled":true,"scanned":0,...}` with an empty `details` — the missing-columns error is
 gone, so the query runs against real columns. **No follow-up has actually been SENT yet**: at the
-time of that run neither automated order had crossed 24h (`2609058GHEA0MK` delivered 2026-09-05
-07:30Z, `260906ATWBXXSC` 2026-09-06 05:41Z). The nightly 04:00 UTC cron picks both up on its next
+time of that run neither automated order had crossed 24h (`<buyer-order-1>` delivered 2026-09-05
+07:30Z, `<buyer-order-2>` 2026-09-06 05:41Z). The nightly 04:00 UTC cron picks both up on its next
 run. Watch `orders.follow_up_sent_at` / `follow_up_error` after that to close the last gap.
 
 > ⚠️ **`DB_PASSWORD` in `.env.local` is STALE and still is.** `scripts/run-migrations.mjs` fails
@@ -501,7 +603,7 @@ Built: `lib/shopee-logistics.ts` (`shipOrder()`, calling `v2.logistics.ship_orde
 `non_integrated` method) + `shipOnce()` in `app/api/webhooks/shopee/route.ts`, wired into
 `runFulfillment()` right after the delivery chat message, independent of whether that message
 sent. Same exactly-once CLAIM -> CALL -> KEEP-OR-RELEASE latch as delivery, on a new
-`orders.shipped_at` (migration 0010, depends on 0008, not yet applied). Gated by its own kill
+`orders.shipped_at` (migration 0010, depends on 0008 — applied 2026-09-06, see below). Gated by its own kill
 switch, `SHOPEE_AUTO_SHIP`, deliberately separate from `SHOPEE_AUTO_FULFILL` — delivery keeps
 running uninterrupted regardless of how this rolls out.
 
@@ -521,7 +623,7 @@ live, not just a code review:**
 ### ✅ LIVE since 2026-09-06 — and the tracking_number question is settled
 
 `FACT-V` 2026-09-06. Both unknowns above are resolved by a real order, not a code review.
-`scripts/ship-shopee-order.mjs --ship 260906ATWBXXSC` (DELTARUNE, buyer `shuwenchai135`) made the
+`scripts/ship-shopee-order.mjs --ship <buyer-order-2>` (DELTARUNE, buyer `<buyer-username-1>`) made the
 byte-identical call `shipOnce()` makes — `POST /api/v2/logistics/ship_order` with
 `{order_sn, non_integrated:{tracking_number:<the order_sn>}}` — and Shopee answered with an empty
 `error`. The READY_TO_SHIP queue went 1 → 0, and `get_order_detail` now reports the order as
@@ -534,7 +636,7 @@ outstanding — but the *first* automated ship has still not been observed, so w
 `orders.shipped_at` and `ship_error` before assuming the wiring is as good as the manual call.
 
 **Two older orders are shipped on Shopee but show `shipped_at = null` here**
-(`260906ATWBXXSC`, shipped by the script; `2609058GHEA0MK`, shipped by hand on 2026-09-05 —
+(`<buyer-order-2>`, shipped by the script; `<buyer-order-1>`, shipped by hand on 2026-09-05 —
 both confirmed `SHIPPED` via `get_order_detail`). Cosmetic: if Shopee ever re-pushes either one,
 `shipOnce()` will claim, call `ship_order` on an already-shipped order, get a rejection and write it
 to `ship_error`. Noise, not harm. Stamp `shipped_at` on those two rows in the Supabase table editor
@@ -576,7 +678,10 @@ earlier `research/2026-08-25-steamshare-competitor-market-pricing.md` sample did
 - **`banned_item_push` (6) and `violation_item_push` (16) are unwired.** A silent Shopee takedown is
   the highest-impact failure mode nothing currently watches for.
 
-Then verify before trusting it, on a real delivered order older than 24h:
+*(The next three paragraphs are misplaced 2026-09-05 notes about the follow-up cron, kept as
+history. The follow-up is ON; the delay is now 72 h, not 24 h — see "The follow-up message".)*
+
+Then verify before trusting it, on a real delivered order older than 72h (24h when written):
 `curl -H "x-api-secret: $API_SECRET" ".../api/cron/follow-up?limit=1"` → expect `sent: 1`, then read
 the thread in Seller Chat. `enabled: false` in that reply means the flip has not reached the running
 deployment. **No `FACT-V` for the send path yet — it has never run against production.**
@@ -584,7 +689,7 @@ deployment. **No `FACT-V` for the send path yet — it has never run against pro
 `FACT-V` 2026-09-05, after the deploy: `GET /api/cron/follow-up` with no auth → **503** with the
 "CRON_SECRET is not set" body, i.e. the route is live, reachable through `proxy.ts` (no login
 redirect) and fails closed. Same deploy, unchanged: `/api/health` → 200, and a real lookup
-(`ssp123` / `ssp266`) still returns a password and a live 5-char code.
+(`<test-order-1>` / `<steam-acct-4>`) still returns a password and a live 5-char code.
 
 The pipeline is deliberately **not** wired into the webhook: the delivery path is the money path, so
 the follow-up shares no code with it, adds no column to its INSERT, and runs a day later in its own
@@ -630,7 +735,7 @@ This should be read into every decision about the supplier layer:
 
 ---
 
-## Second code source: supplier-hosted Guard codes — SHIPPED 2026-09-06, OFF
+## Second code source: supplier-hosted Guard codes — SHIPPED 2026-09-06, LIVE since 2026-09-06 (`SUPPLIER_CODE_SOURCE=true`; heading said OFF until 2026-12-08)
 
 Some of the accounts we sell live on **another of our own websites**, which keeps the Steam
 Guard seed. Their code is not minted here — it lives on that site and has to be fetched over HTTP. Two
@@ -643,7 +748,7 @@ decides where the code is fetched from. An order with no link falls back to its 
 default, which is what the automated Shopee pipeline relies on.
 
 **⚠️ That "identical username" assumption is FALSIFIED for gamersfantasy.my specifically
-(2026-09-06).** The same gamersfantasy order id (`2609069D9MXVAP`) was queried repeatedly in
+(2026-09-06).** The same gamersfantasy order id (`<supplier-order-1>`) was queried repeatedly in
 one day and returned FOUR different usernames — this supplier hands out accounts from a pool
 per order id, not one fixed account. `cyberspace.cyou` has been repeatedly confirmed stable
 and is NOT affected. Fix shipped: `lib/code-source/gamersfantasy.ts` now calls the supplier's
@@ -656,9 +761,9 @@ the credentials phase fresh too, via the same per-site resolver map
 (`CREDENTIAL_RESOLVERS`) that `lookupCode` uses for the code phase — both share
 `resolveSupplierTarget()` so they can never disagree about which site/order id they're
 targeting. `FACT-V` 2026-09-06: four back-to-back `phase: "credentials"` calls against a real
-test order (`GF-POOL-TEST-001`, mapped to gamersfantasy order `2609069D9MXVAP`, stored
-`steam_accounts.username` = `evilfantasynine1`) returned THREE different accounts —
-`evilfantasy9`, `evilfantasynine4`, `evilfantasynine3` (twice) — never once the stale stored
+test order (`<test-order-11>`, mapped to gamersfantasy order `<supplier-order-1>`, stored
+`steam_accounts.username` = `<steam-acct-10>`) returned THREE different accounts —
+`<steam-acct-11>`, `<steam-acct-12>`, `<steam-acct-13>` (twice) — never once the stale stored
 value. Zero redemptions spent (`prechkorder` is the free action). Test order deleted after;
 the onboarded account/game/link were kept, same convention as the Sekiro entry above.
 
@@ -799,14 +904,14 @@ new `orders` columns, both shape constraints present.
 **A real Steam Guard code was fetched end to end through the shipped code path.** Ghost of
 Tsushima, our order id mapped to that site's order id, `getCodeForAccount()` called exactly as
 `/api/lookup` calls it → HTTP 200 with a live 5-character code in 5677 ms. The buyer flow
-works. Chaison then confirmed a second order (`int123`) working through the browser.
+works. Chaison then confirmed a second order (`<test-order-7>`) working through the browser.
 
 **Two test orders exist in production:**
 
 | Our order id | Game | State |
 |---|---|---|
-| `gho123` | Ghost of Tsushima | ⚠️ that site's order has hit its redemption cap — needs a reset before it works again |
-| `int123` | Into the Dead | ✅ confirmed working by Chaison |
+| `<test-order-10>` | Ghost of Tsushima | ⚠️ that site's order has hit its redemption cap — needs a reset before it works again |
+| `<test-order-7>` | Into the Dead | ✅ confirmed working by Chaison |
 
 Usernames deliberately omitted: an order id plus its username is a working credential pair for
 `/api/lookup`, and this repo is public — that is exactly Open Item 0 below. They are in
@@ -824,7 +929,7 @@ Usernames deliberately omitted: an order id plus its username is a working crede
 - **Migration `0013` is applied.** `supplier_code_log` exists and holds real rows.
 - **A full end-to-end test was run against a NEW gamersfantasy.my account** (not just
   cyberspace, which was already proven): `scripts/setup-supplier-test-order.mjs --username
-  <supplier-username> --order-id GF-SEKIRO-TEST-001` onboarded Sekiro: Shadows Die Twice GOTY Edition
+  <supplier-username> --order-id <test-order-12>` onboarded Sekiro: Shadows Die Twice GOTY Edition
   (game + `steam_accounts` row + `account_games` link — these were KEPT as real inventory, not
   test throwaway). `POST /api/lookup` with `phase: "credentials"` then `phase: "code"` against
   the real production API returned genuine credentials and then a live 5-character code. The
@@ -935,8 +1040,8 @@ even after a schema change. Recommend never listing RDR2 rather than treating it
 ### Duplicate Resident Evil Requiem row deleted
 
 `Resident Evil Requiem Deluxe Edition` was a second `games` row for the live
-`Resident Evil Requiem` (`45667475242`) — same app 3764200, same order `2609069D9MXVAP`, same pool —
-and held a duplicate `evilfantasynine1` link that double-counted that account in the least-loaded
+`Resident Evil Requiem` (`45667475242`) — same app 3764200, same order `<supplier-order-1>`, same pool —
+and held a duplicate `<steam-acct-10>` link that double-counted that account in the least-loaded
 allocator. Row and link deleted; the survivor holds all five pool accounts. No second Shopee listing
 was made, deliberately: a duplicate listing of a live product splits ranking and reviews.
 
@@ -959,7 +1064,7 @@ Part 4, drafts created, mapped, then published. Shop is now **33 live + 2 held**
 
 ### ⛔ Red Dead Redemption 2 — seeded, linked, NOT listed
 
-`260906BDEGWW2M` / `fantasy2redemption`. Two independent reasons, reached separately:
+`<supplier-order-2>` / `<steam-acct-14>`. Two independent reasons, reached separately:
 
 - The supplier's own `instruct` field: *"You MUST setup the bypass patch in tutorial! No rockstar
   code will be given."* No Social Club credential is supplied at all.
@@ -969,10 +1074,10 @@ Part 4, drafts created, mapped, then published. Shop is now **33 live + 2 held**
 
 Selling a title needing a third-party patch also sits badly against a placeholder `/terms`.
 
-### `260906BDBHJFR6` is a duplicate Cyberpunk order — unresolved
+### `<supplier-order-3>` is a duplicate Cyberpunk order — unresolved
 
-`prechkorder` returns `cyberfantasy2077`, byte-identical to the account already held under
-`260906BAU2JQ0W`. One Steam account, two order ids. Left unseeded on purpose:
+`prechkorder` returns `<steam-acct-15>`, byte-identical to the account already held under
+`<supplier-order-4>`. One Steam account, two order ids. Left unseeded on purpose:
 `seed-suppliers.mjs` hard-exits on duplicate usernames, so adding it blocks the write for **every**
 supplier account. It is either double the code capacity or a double purchase, depending on whether
 the two ids carry independent caps. Cheap to test; not tested.
@@ -980,7 +1085,7 @@ the two ids carry independent caps. Cheap to test; not tested.
 ## 🟢 SUPPLIER CATALOGUE IS LIVE — 18 published 2026-09-06
 
 The second code source is deployed and serving. Verified before publishing, on production, with a
-single lookup against the `int123` test order: **HTTP 409 `not_ready`** with the "Log in to Steam
+single lookup against the `<test-order-7>` test order: **HTTP 409 `not_ready`** with the "Log in to Steam
 first" message. That message is only reachable after the supplier was actually contacted — a kill
 switch that was off would have returned `supplier_error` instead — so it proves the build is
 deployed AND `SUPPLIER_CODE_SOURCE` is on, **without spending a redemption** (a not_ready issues no
@@ -993,8 +1098,8 @@ product. All at stock 99999 with 3-month installment.
 
 | Item | Why |
 |---|---|
-| DELTARUNE `47167470545` | account `uchgi` **recovering** — 305 REACHED LIMIT. Already blocked a paying buyer (`260906ATWBXXSC`); its stock reads 99998 because that sale went through. |
-| Ghost of Tsushima `46067470527` | account `xiv7s7552` **recovering** — exhausted by development testing |
+| DELTARUNE `47167470545` | account `<steam-acct-8>` **recovering** — 305 REACHED LIMIT. Already blocked a paying buyer (`<buyer-order-2>`); its stock reads 99998 because that sale went through. |
+| Ghost of Tsushima `46067470527` | account `<steam-acct-9>` **recovering** — exhausted by development testing |
 
 Both need a reset from cyberspace.cyou before they can be published. Everything else about them is
 ready — banner, copy, mapping, price.
@@ -1027,7 +1132,7 @@ miss `lib/catalogue.ts` and render as "art pending" with no Buy button.
 
 Shop now holds **10 live (our own TOTP) + 18 supplier drafts + 2 flagged drafts**.
 
-**`master` was pushed 2026-09-06**, so Vercel has the supplier code path. **Two steps remain, both
+*(Superseded the same day: both steps below were done — see "SUPPLIER CATALOGUE IS LIVE" and "LIVE for real buyers".)* **`master` was pushed 2026-09-06**, so Vercel has the supplier code path. **Two steps remain, both
 console-only:**
 
 1. `SUPPLIER_CODE_SOURCE=true` in Vercel production, **then REDEPLOY** — Vercel bakes env vars into a
@@ -1053,8 +1158,8 @@ Horizon Zero Dawn. Worse than Wukong, where the shared accounts at least back a 
 
 ### Still flagged, not to be published
 
-DELTARUNE (`uchgi`) and Ghost of Tsushima (`xiv7s7552`) are both `recovering` — confirmed exhausted
-by a live `305 REACHED LIMIT`. DELTARUNE has already blocked a paying buyer (`260906ATWBXXSC`).
+DELTARUNE (`<steam-acct-8>`) and Ghost of Tsushima (`<steam-acct-9>`) are both `recovering` — confirmed exhausted
+by a live `305 REACHED LIMIT`. DELTARUNE has already blocked a paying buyer (`<buyer-order-2>`).
 Neither can deliver even after the deploy; they need a reset from cyberspace.cyou first.
 
 ## 🚨 Open item 0 — LIVE ACCOUNT CREDENTIALS ARE PUBLISHED IN THIS REPO
@@ -1062,10 +1167,16 @@ Neither can deliver even after the deploy; they need a reset from cyberspace.cyo
 **Found by the security review on 2026-09-06. This is not new, and it outranks everything
 else open.**
 
-`/api/lookup` needs exactly two things: a Shopee order id and the matching Steam username.
-It then returns that account's **password and a live Guard code**.
+> **Update 2026-12-08:** since 2026-09-06 `/api/lookup` needs **only the order id** (the username
+> check was dropped), so a published test order id is a working credential on its own. Step 2
+> below (redaction of the working tree) is DONE on the overnight branch — placeholders, key in
+> `local/PUBLISHED-IDS-MOVED-2026-12-08.md`. Steps 1, 3 and 4 are still open and are in OWNER
+> ACTIONS at the top. Git history still holds every value.
 
-Both halves of that pair are published, in this repo, for **all six sellable accounts**:
+`/api/lookup` needed exactly two things when this was written: a Shopee order id and the matching
+Steam username. It then returns that account's **password and a live Guard code**.
+
+Both halves of that pair were published, in this repo, for **all six sellable accounts**:
 
 - `docs/order-fulfillment-sop.md` — the test-order-id convention and the worked examples
 - `CHECKPOINT.md` — this file: the inventory table's "Test order" column, and the
@@ -1083,9 +1194,9 @@ This is **worse than any finding in the supplier feature**, and it is entirely p
 1. **Rotate the six accounts' passwords.** Lookup reads live from the DB, so existing buyers
    pick up new values automatically. This is the only step that revokes what is already
    public — git history still holds the old values even after step 2.
-2. **Redact the pairs** from `docs/order-fulfillment-sop.md` and this file. Use placeholders,
-   not real values, and change the test-order-id convention so it is not derivable from a
-   username.
+2. ~~**Redact the pairs** from `docs/order-fulfillment-sop.md` and this file.~~ Done 2026-12-08
+   on the overnight branch (placeholders). Still open: change the test-order-id convention so
+   it is not derivable from a username.
 3. **Consider making the repo private.** It is public only because Vercel Hobby requires it
    for git deploys; a paid plan removes that constraint.
 4. Until 1 is done, treat every fleet password as compromised.
@@ -1119,6 +1230,10 @@ least visible after the fact. That is detection, not prevention.
 `/api/auth/login` (the per-IP machinery in `lib/rate-limit.ts` already exists and could be
 reused); expire sessions; require step-up re-auth for reveal specifically.
 
+> **Update 2026-12-08 (overnight branch, NOT deployed):** login throttling (per IP + global) and
+> server-side session expiry are built in `5488bd3`, plus `POST /api/auth/logout`. Still open:
+> confirm `DASHBOARD_PASSWORD` is long and random (OWNER ACTIONS), and step-up re-auth for reveal.
+
 ---
 
 ## ⚠️ Open item 1 — ROTATE THESE CREDENTIALS
@@ -1140,11 +1255,11 @@ fresh clone now scans clean. Public repos are scraped by credential bots within 
   would have built Steamshare's schema inside an unrelated project.
 - **`DASHBOARD_PASSWORD`** — still a placeholder; change in `.env.local` **and** Vercel env vars.
   Guards the admin panel, which exposes every stored Steam credential.
-- **`ssp266`'s Steam password** — change on Steam, then re-run the seed script
-  (now takes `SSP266_PASSWORD` as an env var instead of hardcoding it)
+- **`<steam-acct-4>`'s Steam password** — change on Steam, then re-run the seed script
+  (now takes `<the account's password env var, named in scripts/seed-test-account.mjs>` as an env var instead of hardcoding it)
 
 **Confirmed clean, never committed:** `.env.local`, Supabase service role key,
-`ACCOUNTS_ENCRYPTION_KEY`, `AUTH_SECRET`, `API_SECRET`, Vercel token, `ssp266`'s `shared_secret`.
+`ACCOUNTS_ENCRYPTION_KEY`, `AUTH_SECRET`, `API_SECRET`, Vercel token, `<steam-acct-4>`'s `shared_secret`.
 Only tracked env file is `.env.local.example`, all values blank.
 
 **Rule:** this repo is public. Never write a real credential into any tracked file, docs included.
@@ -1231,8 +1346,8 @@ Only tracked env file is `.env.local.example`, all values blank.
 6. **`orders.shopee_order_id` is not unique on its own — latent lookup-killer.** The constraint is on
    `(shopee_order_id, shopee_buyer_id)`, but `verifyShopeeOrder()` queries on `shopee_order_id` alone
    with `.maybeSingle()`, which **errors** on duplicates — so two rows sharing an order id 404 the
-   lookup for *every* buyer on that id. Hit for real on 2026-08-26 (`ssp123`; older row renamed to
-   `ssp123-legacy`). Since the buyer-id field is legacy — the form collects username now — the fix is
+   lookup for *every* buyer on that id. Hit for real on 2026-08-26 (`<test-order-1>`; older row renamed to
+   `<test-order-1>-legacy`). Since the buyer-id field is legacy — the form collects username now — the fix is
    a unique index on `shopee_order_id` alone.
    ✅ **RESOLVED 2026-09-05.** `0005_orders_order_id_unique.sql` is **applied to production** and
    verified. Its duplicate guard passed, so no legacy duplicates remained. 0007 and 0008 landed in
@@ -1246,7 +1361,7 @@ Only tracked env file is `.env.local.example`, all values blank.
    is live in production. No migration was needed.
 8. **Supabase project pause = silent, invisible lookup failure — found and fixed 2026-09-03.** The
    project was paused (likely free-tier inactivity) and every single buyer lookup — verified as far
-   back as `ssp123`/`dub123`/`sss123` — was 404ing identically after a ~14.4s timeout. This is
+   back as `<test-order-1>`/`<test-order-2>`/`<test-order-4>` — was 404ing identically after a ~14.4s timeout. This is
    indistinguishable from a normal "order not found" response by design (security requirement:
    `/api/lookup` can't leak *why* a lookup failed). Nobody noticed until this session tested it
    directly — there was no monitoring of any kind on this failure mode. **Confirmed resolved**
@@ -1283,13 +1398,13 @@ not a git repo and not inside OneDrive.
 
 | Account | Game | App ID | Test order | Status |
 |---|---|---|---|---|
-| `gscal1` | DAVE THE DIVER | `1868140` | `gsc123` | `active` — verified live |
-| `dubust22` | Euro Truck Simulator 2 | `227300` | `dub123` | `active` — verified live |
-| `ss_schedule11` | Schedule I | `3164500` | `sss123` | `active` — verified live |
-| `ssp266` | Escape From Duckov | `3167020` | `ssp123` | `active` — verified live |
-| `ghjjK458` | Dokimon (free, no DLC) | `2019300` | `ghj123` | `active` — verified live |
-| `Fishy790` | How to Fish | `4001890` | `fis123` | `active` — verified live |
-| `guisio78` | — (intended Family View acct) | — | — | seeded, no game |
+| `<steam-acct-1>` | DAVE THE DIVER | `1868140` | `<test-order-3>` | `active` — verified live |
+| `<steam-acct-2>` | Euro Truck Simulator 2 | `227300` | `<test-order-2>` | `active` — verified live |
+| `<steam-acct-3>` | Schedule I | `3164500` | `<test-order-4>` | `active` — verified live |
+| `<steam-acct-4>` | Escape From Duckov | `3167020` | `<test-order-1>` | `active` — verified live |
+| `<steam-acct-5>` | Dokimon (free, no DLC) | `2019300` | `<test-order-5>` | `active` — verified live |
+| `<steam-acct-6>` | How to Fish | `4001890` | `<test-order-6>` | `active` — verified live |
+| `<steam-acct-7>` | — (intended Family View acct) | — | — | seeded, no game |
 
 **Verified on production 2026-08-26**, all six sellable accounts: lookup returns a code; the returned
 password round-trips to the tracker value (proving the right `ACCOUNTS_ENCRYPTION_KEY`); two lookups
@@ -1314,21 +1429,21 @@ Seeding is now scripted and idempotent: `scripts/seed-fleet.mjs` (reads the loca
 ### Family lockdown — child-account model (revised 2026-08-26)
 
 **Superseded the 2026-08-25 "never join a Steam Family" stance.** Chaison found the working
-configuration: the selling accounts join the family as **child** members, not adults, with `guisio78`
+configuration: the selling accounts join the family as **child** members, not adults, with `<steam-acct-7>`
 as the adult/parent. The parent then sets parental controls + PIN on each child, and Chaison confirms
 **all of them now require a PIN to access the account**.
 
 **What this fixes versus the 2026-08-25 failure:** that test used *his personal account* as the
 family adult, which pooled his real library and left a Valve-visible link between his real identity
-and payment history and a selling account. `guisio78` is a burner created for exactly this role — no
+and payment history and a selling account. `<steam-acct-7>` is a burner created for exactly this role — no
 personal library, no real identity, nothing to pool. That specific failure does not recur.
 
 **Structure**
 
 | Role | Account |
 |---|---|
-| Adult / parent (holds the PIN) | `guisio78` |
-| Children (selling accounts) | `gscal1`, `dubust22`, `ss_schedule11`, `ssp266`, `ghjjK458`, `Fishy790` |
+| Adult / parent (holds the PIN) | `<steam-acct-7>` |
+| Children (selling accounts) | `<steam-acct-1>`, `<steam-acct-2>`, `<steam-acct-3>`, `<steam-acct-4>`, `<steam-acct-5>`, `<steam-acct-6>` |
 
 #### Open before this is relied on
 
@@ -1347,7 +1462,7 @@ personal library, no real identity, nothing to pool. That specific failure does 
    collapses per-title pricing exactly as it did on 2026-08-25.
 4. **1-year slot cooldown.** An account that leaves a family cannot join another for a year. Get the
    slot assignments right the first time — this is not cheap to re-arrange.
-5. **PINs are recorded for one account only.** `gscal1`'s is in the local tracker; the other six need
+5. **PINs are recorded for one account only.** `<steam-acct-1>`'s is in the local tracker; the other six need
    theirs recorded there too, at the time they are set.
 
 A 4-digit PIN with a public brute-forcer is still friction rather than a lock. The durable control
@@ -1596,7 +1711,7 @@ These are **not** settled. Test before scaling.
    *personal* account as the family adult and hit real, non-misconfigured behaviour — Steam Families
    pool libraries, so his whole personal library flowed in, and it left a Valve-visible link between
    his real identity and a selling account. That killed the personal-parent version. On 2026-08-26 he
-   found the working shape instead: selling accounts join as **child** members under `guisio78`, a
+   found the working shape instead: selling accounts join as **child** members under `<steam-acct-7>`, a
    burner adult with no personal library, and the parent's parental-control PIN gates access on every
    child. The earlier "never join a Steam Family, use Family View standalone" verdict is superseded.
    **Still unverified and load-bearing** (see the Family lockdown section above): the 6-member cap
@@ -1606,7 +1721,7 @@ These are **not** settled. Test before scaling.
    Remaining soft spot regardless: a buyer holding the password can pull a Guard code from our own
    site, so password change is the weakest link.
 3. ~~**Steam Desktop Authenticator still links new accounts.**~~ **Confirmed working 2026-08-25** —
-   `dubust22` linked successfully and produced a valid `shared_secret`. SDA remains unmaintained
+   `<steam-acct-2>` linked successfully and produced a valid `shared_secret`. SDA remains unmaintained
    (last release Oct 2023), so this could break on any Valve change; keep `dyc3/steamguard-cli` as
    the fallback and re-check on each new account rather than assuming.
 
