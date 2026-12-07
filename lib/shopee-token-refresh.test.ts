@@ -18,10 +18,14 @@ function harness(over: Partial<RefreshDeps> & { row?: StoredTokenRow } = {}) {
     accessTokenExpiresAt: new Date(NOW + 5 * 60_000), // inside the 15-min buffer
     updatedAt: "2026-12-08T00:00:00.000000+00:00",
   };
-  const calls = { refresh: 0, save: 0, logs: [] as string[] };
+  const calls = { refresh: 0, save: 0, releases: 0, logs: [] as string[] };
   const deps: RefreshDeps = {
     read: async () => row,
     claim: async (_shop, expected) => expected === row.updatedAt,
+    release: async (_shop, claimAt, restoreTo) => {
+      calls.releases += 1;
+      if (row.updatedAt === claimAt) row = { ...row, updatedAt: restoreTo };
+    },
     refresh: async () => {
       calls.refresh += 1;
       return { accessToken: "new-access", refreshToken: "new-refresh", expireIn: 14400 };
@@ -114,7 +118,9 @@ test("a loser facing an already-expired token waits, then gives up loudly", asyn
     },
   });
   h.deps.claim = async () => {
-    h.setRow({ ...h.getRow(), updatedAt: "claimed-by-other" });
+    // Another request's claim, made just now (its lease never lapses here:
+    // the fake clock does not move).
+    h.setRow({ ...h.getRow(), updatedAt: new Date(NOW).toISOString() });
     return false;
   };
   await assert.rejects(getValidAccessTokenWith(h.deps), /did not finish in time/);
@@ -236,4 +242,91 @@ test("a loser waits out a slow refresh (several seconds) instead of failing", as
   };
   assert.equal(await getValidAccessTokenWith(h.deps), "winner-access");
   assert.equal(h.calls.refresh, 0);
+});
+
+/* ── Lease release and takeover (review 2026-12-08, second pass) ───────── */
+
+function expiredRow(updatedAt: string): StoredTokenRow {
+  return {
+    shopId: 7,
+    accessToken: "old-access",
+    refreshToken: "old-refresh",
+    accessTokenExpiresAt: new Date(NOW - 1000),
+    updatedAt,
+  };
+}
+
+/** A claim that really moves updated_at to the value the caller asked for. */
+function realClaim(h: ReturnType<typeof harness>) {
+  return async (_shop: number, expected: string, claimAt: string) => {
+    if (expected !== h.getRow().updatedAt) return false;
+    h.setRow({ ...h.getRow(), updatedAt: claimAt });
+    return true;
+  };
+}
+
+test("a refresh that throws releases the lease, so the next caller claims at once", async () => {
+  const old = new Date(NOW - 3600_000).toISOString();
+  const h = harness({ row: expiredRow(old) });
+  h.deps.claim = realClaim(h);
+  const realRefresh = h.deps.refresh;
+  let first = true;
+  h.deps.refresh = async (...args) => {
+    if (first) {
+      first = false;
+      h.calls.refresh += 1;
+      throw new Error("Shopee RefreshAccessToken failed: error_server");
+    }
+    return realRefresh(...args);
+  };
+  await assert.rejects(getValidAccessTokenWith(h.deps), /error_server/);
+  assert.equal(h.getRow().updatedAt, old, "updated_at is put back: no lease held");
+  assert.equal(h.calls.releases, 1);
+  assert.ok(h.calls.logs.some((l) => l.includes("released")), "the failure is logged with its claim");
+
+  // Second caller, same instant: no 15 s wait, it claims and refreshes.
+  let slept = 0;
+  h.deps.sleep = async () => {
+    slept += 1;
+  };
+  assert.equal(await getValidAccessTokenWith(h.deps), "new-access");
+  assert.equal(slept, 0);
+  assert.equal(h.calls.refresh, 2);
+});
+
+test("a claim that throws (it may have applied) still releases its lease", async () => {
+  const old = new Date(NOW - 3600_000).toISOString();
+  const h = harness({ row: expiredRow(old) });
+  h.deps.claim = async (_shop, _expected, claimAt) => {
+    h.setRow({ ...h.getRow(), updatedAt: claimAt }); // applied in Postgres...
+    throw new Error("socket hang up"); // ...but the answer was lost
+  };
+  await assert.rejects(getValidAccessTokenWith(h.deps), /socket hang up/);
+  assert.equal(h.getRow().updatedAt, old);
+  assert.equal(h.calls.refresh, 0);
+});
+
+test("a waiter takes over once a dead winner's lease lapses, instead of waiting out and throwing", async () => {
+  let clock = NOW;
+  // A winner claimed 20 s ago and died (never refreshed, never released).
+  const h = harness({
+    row: expiredRow(new Date(NOW - 20_000).toISOString()),
+    now: () => clock,
+  });
+  h.deps.claim = realClaim(h);
+  h.deps.sleep = async (ms) => {
+    clock += ms;
+  };
+  assert.equal(await getValidAccessTokenWith(h.deps), "new-access");
+  assert.equal(h.calls.refresh, 1);
+  // It claimed as soon as the lease lapsed, not after the full wait.
+  assert.ok(clock - NOW >= CLAIM_LEASE_MS - 20_000, "did not claim inside the lease");
+  assert.ok(clock - NOW <= CLAIM_LEASE_MS - 20_000 + 1000, "claimed within a poll of the lapse");
+});
+
+test("the lease outlasts the refresh timeout plus the save retries, and a loser waits at least the timeout", async () => {
+  const { REFRESH_TIMEOUT_MS, LOSER_WAIT_MS } = await import("./shopee-token-refresh.ts");
+  assert.ok(REFRESH_TIMEOUT_MS >= 20_000, "a slow but completed refresh must not be thrown away");
+  assert.ok(CLAIM_LEASE_MS >= REFRESH_TIMEOUT_MS + 1_250 + 5_000);
+  assert.ok(LOSER_WAIT_MS >= REFRESH_TIMEOUT_MS);
 });

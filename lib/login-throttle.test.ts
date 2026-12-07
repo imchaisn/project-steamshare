@@ -33,7 +33,9 @@ test("constantTimeEqual matches only identical strings", () => {
 /* ── Review 2026-12-08 ─────────────────────────────────────────────────── */
 
 import {
+  LOGIN_DEVICE_BUCKET,
   LOGIN_GLOBAL_BUCKET,
+  LOGIN_MAX_FAILURES_DEVICE,
   __setLoginThrottleClientForTests,
   clearLoginReservation,
   ipBucketKey,
@@ -54,14 +56,22 @@ test("IPv6 addresses share one bucket per /64; IPv4 and mapped IPv4 stay per add
 });
 
 test("with its own row counted, the N+1th attempt from an IP is the first blocked", () => {
-  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP, 1, false), null);
-  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP + 1, 1, false), "ip");
+  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP, 1, "untrusted"), null);
+  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP + 1, 1, "untrusted"), "ip");
 });
 
-test("a trusted caller skips the global cap but never the per-IP cap", () => {
-  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_GLOBAL + 1, false), "global");
-  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_GLOBAL + 1, true), null);
-  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP + 1, 1, true), "ip");
+test("an API_SECRET caller skips the shared cap but never the per-IP cap", () => {
+  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_GLOBAL + 1, "untrusted"), "global");
+  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_GLOBAL + 1, "api"), null);
+  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP + 1, 1, "api"), "ip");
+});
+
+test("a known-device caller is capped by its OWN small shared bucket, never unlimited", () => {
+  // Its second count is the login:kd bucket, not login:*.
+  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_DEVICE, "device"), null);
+  assert.equal(loginBlockedReserved(1, LOGIN_MAX_FAILURES_DEVICE + 1, "device"), "global");
+  assert.equal(loginBlockedReserved(LOGIN_MAX_FAILURES_PER_IP + 1, 1, "device"), "ip");
+  assert.ok(LOGIN_MAX_FAILURES_DEVICE < LOGIN_MAX_FAILURES_GLOBAL);
 });
 
 test("a parallel burst from one IP gets at most the per-IP cap through", async () => {
@@ -95,11 +105,44 @@ test("a spray that fills the global bucket does not lock out a trusted owner", a
   __setLoginThrottleClientForTests(db);
   try {
     assert.equal((await reserveLoginAttempt("5.5.5.5")).blocked, "global");
-    const owner = await reserveLoginAttempt("6.6.6.6", { trusted: true });
+    const owner = await reserveLoginAttempt("6.6.6.6", { tier: "device" });
     assert.equal(owner.blocked, null);
     // A correct password clears the owner's reservation rows.
     await clearLoginReservation(owner.reservedIds);
     assert.equal(db.rows("lookup_attempts").filter((r) => r.ip === "login:6.6.6.6").length, 0);
+  } finally {
+    __setLoginThrottleClientForTests(null);
+  }
+});
+
+test("a stolen known-device marker replayed from rotating IPs gets bounded guesses only", async () => {
+  const db = new FakeSupabase();
+  __setLoginThrottleClientForTests(db);
+  try {
+    let through = 0;
+    // One attempt per address: the per-IP cap never bites.
+    for (let i = 0; i < LOGIN_MAX_FAILURES_DEVICE + 30; i++) {
+      const r = await reserveLoginAttempt(`10.0.${Math.floor(i / 250)}.${i % 250}`, { tier: "device" });
+      if (r.blocked === null) through += 1;
+    }
+    assert.equal(through, LOGIN_MAX_FAILURES_DEVICE);
+    // Its failures do not fill the untrusted bucket, and vice versa.
+    assert.equal(db.rows("lookup_attempts").filter((r) => r.ip === LOGIN_GLOBAL_BUCKET).length, 0);
+    assert.equal(db.rows("lookup_attempts").filter((r) => r.ip === LOGIN_DEVICE_BUCKET).length, through);
+  } finally {
+    __setLoginThrottleClientForTests(null);
+  }
+});
+
+test("a failure recorded without a reservation lands in the caller's own shared bucket", async () => {
+  const { recordLoginFailure } = await import("./login-throttle.ts");
+  const db = new FakeSupabase();
+  __setLoginThrottleClientForTests(db);
+  try {
+    await recordLoginFailure("7.7.7.7", "device");
+    await recordLoginFailure("7.7.7.8");
+    assert.equal(db.rows("lookup_attempts").filter((r) => r.ip === LOGIN_DEVICE_BUCKET).length, 1);
+    assert.equal(db.rows("lookup_attempts").filter((r) => r.ip === LOGIN_GLOBAL_BUCKET).length, 1);
   } finally {
     __setLoginThrottleClientForTests(null);
   }

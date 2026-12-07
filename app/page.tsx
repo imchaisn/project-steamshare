@@ -57,7 +57,13 @@ type CodeState =
   | { name: "idle" }
   | { name: "loading" }
   | { name: "done"; code: string; codeChanged: boolean | null }
-  | { name: "error"; message: string };
+  /**
+   * retryRefresh: the error was a deferred forced refresh (HTTP 429 with
+   * refreshDeferred from /api/lookup). "Try again" must then ask for the
+   * newest code again (refresh=true); a plain retry would be served the
+   * cached code Steam already rejected (review 2026-12-08).
+   */
+  | { name: "error"; message: string; retryRefresh?: boolean };
 
 /** Order-level state. Deliberately carries no credentials — those are per game. */
 type Stage =
@@ -263,7 +269,11 @@ export default function LookupPage() {
       if (!res.ok) {
         setCodes((prev) => ({
           ...prev,
-          [game.gameId]: { name: "error", message: genericErrorFor(res, data) },
+          [game.gameId]: {
+            name: "error",
+            message: genericErrorFor(res, data),
+            retryRefresh: refresh && data.refreshDeferred === true,
+          },
         }));
         return;
       }
@@ -491,7 +501,7 @@ export default function LookupPage() {
                                 </p>
                                 <button
                                   type="button"
-                                  onClick={() => handleGetCode(game)}
+                                  onClick={() => handleGetCode(game, code.retryRefresh === true)}
                                   className="btn btn-primary w-full justify-between"
                                 >
                                   <span>Try again</span>

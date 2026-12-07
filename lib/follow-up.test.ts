@@ -187,3 +187,49 @@ test("the order-detail read happens before the claim, not between claim and send
   assert.ok(detailAt < claimAt, "detail read must precede the claim");
   assert.ok(claimAt < sendAt);
 });
+
+// ── Pre-claim failures still count toward the attempt cap (review 2026-12-08) ──
+
+test("a row that fails before the claim three runs in a row is retired by the attempt cap", async () => {
+  const { recordPreClaimFailure, MAX_FOLLOW_UP_ATTEMPTS } = await import("./follow-up.ts");
+  const { FakeSupabase } = await import("./testing/fake-supabase.ts");
+  const db = new FakeSupabase().seed("orders", [
+    { shopee_order_id: ORDER_SN, follow_up_sent_at: null, follow_up_attempts: 0, follow_up_error: null },
+  ]);
+  for (let run = 0; run < MAX_FOLLOW_UP_ATTEMPTS; run++) {
+    const row = db.rows("orders")[0] as { id: string; follow_up_attempts: number | null };
+    await recordPreClaimFailure(db as never, row, `${ORDER_SN}: order is READY_TO_SHIP; left for a later run.`);
+  }
+  const after = db.rows("orders")[0];
+  assert.equal(after.follow_up_attempts, MAX_FOLLOW_UP_ATTEMPTS);
+  // The candidate query filters .lt("follow_up_attempts", MAX_FOLLOW_UP_ATTEMPTS).
+  assert.ok(!((after.follow_up_attempts as number) < MAX_FOLLOW_UP_ATTEMPTS), "no longer a candidate");
+  assert.equal(after.follow_up_sent_at, null, "the latch is never touched");
+});
+
+test("a pre-claim failure never overwrites a concurrent run's claim marker", async () => {
+  const { recordPreClaimFailure, FOLLOW_UP_CLAIM_MARKER } = await import("./follow-up.ts");
+  const { FakeSupabase } = await import("./testing/fake-supabase.ts");
+  const db = new FakeSupabase().seed("orders", [
+    {
+      shopee_order_id: ORDER_SN,
+      // Another run claimed it after this run read it.
+      follow_up_sent_at: "2026-12-08T04:00:00.000Z",
+      follow_up_attempts: 1,
+      follow_up_error: FOLLOW_UP_CLAIM_MARKER,
+    },
+  ]);
+  const stale = { id: db.rows("orders")[0].id as string, follow_up_attempts: 0 };
+  await recordPreClaimFailure(db as never, stale, `${ORDER_SN}: could not read the order detail; left for a later run.`);
+  const after = db.rows("orders")[0];
+  assert.equal(after.follow_up_error, FOLLOW_UP_CLAIM_MARKER);
+  assert.equal(after.follow_up_attempts, 1);
+});
+
+test("no pre-claim failure path uses the unconditional recordError", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./follow-up.ts", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("async function followUpOnce("));
+  const preClaim = fn.slice(0, fn.indexOf("follow_up_error: FOLLOW_UP_CLAIM_MARKER"));
+  assert.ok(!preClaim.includes("recordError("), "pre-claim paths must use recordPreClaimFailure");
+});

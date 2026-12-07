@@ -1,5 +1,13 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { COOKIE_NAME, verifySession, verifyApiSecret } from "@/lib/auth";
+import {
+  COOKIE_NAME,
+  KNOWN_DEVICE_COOKIE,
+  knownDeviceCookieOptions,
+  shouldRefreshKnownDevice,
+  signKnownDevice,
+  verifySession,
+  verifyApiSecret,
+} from "@/lib/auth";
 
 /** Paths that never require authentication. */
 const PUBLIC_PREFIXES = [
@@ -36,7 +44,23 @@ export async function proxy(request: NextRequest) {
 
   if (cookieValue && authSecret) {
     const valid = await verifySession(cookieValue, authSecret);
-    if (valid) return NextResponse.next();
+    if (valid) {
+      const response = NextResponse.next();
+      // (Re)issue the known-device marker on admin page views (review
+      // 2026-12-08): an owner whose session predates the marker gets one
+      // without logging in, and an owner who uses /admin keeps a fresh one,
+      // so his next login after the session expires is never stuck behind a
+      // sprayed global cap. The marker is path-scoped to /api/auth, so it
+      // cannot be read here; re-issuing is a cheap HMAC. See lib/auth.ts.
+      if (shouldRefreshKnownDevice(request.method, pathname)) {
+        response.cookies.set(
+          KNOWN_DEVICE_COOKIE,
+          await signKnownDevice(authSecret),
+          knownDeviceCookieOptions(),
+        );
+      }
+      return response;
+    }
   }
 
   const loginUrl = new URL("/admin/login", request.url);

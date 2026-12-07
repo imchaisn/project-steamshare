@@ -79,7 +79,7 @@ export const FOLLOW_UP_MAX_AGE_DAYS = 25;
 
 /**
  * Give up after this many attempts on one order. The counter is incremented
- * on claim, so a row that fails for a structural reason (deleted buyer, chat
+ * on claim and on a failure just before it (recordPreClaimFailure), so a row that fails for a structural reason (deleted buyer, chat
  * permission revoked) drops out of the query after three nights instead of
  * costing two Shopee API calls a night until it ages out.
  */
@@ -141,7 +141,8 @@ export const FOLLOW_UP_CLAIM_MARKER =
  *             cancel/return is the surest way to a 1-star review and reads
  *             badly in a Shopee dispute. Latched as done without sending.
  *   - later — anything else (not shipped yet, or a status we do not know).
- *             Released for a later run; the attempt cap retires it.
+ *             Left for a later run; each such run counts one attempt
+ *             (recordPreClaimFailure), so the attempt cap retires it.
  * Finding 2026-12-08: the status was fetched and never checked.
  */
 export type FollowUpStatusDecision = "send" | "never" | "later";
@@ -416,7 +417,10 @@ async function followUpOnce(
   // plus a possible token refresh, and while it sat between the claim and
   // the send a slow answer could push the send past maxDuration, leaving a
   // row that looked sent forever. Nothing is claimed yet, so a failure here
-  // needs no release — the row simply stays on the list.
+  // needs no release. It still COUNTS as an attempt (recordPreClaimFailure),
+  // so a row that can never get past this point is retired by the attempt
+  // cap after MAX_FOLLOW_UP_ATTEMPTS runs instead of being re-read nightly
+  // until it ages out (review 2026-12-08).
   //
   // Re-read from Shopee rather than from our own row: `orders` has never
   // stored a buyer user id (0008 made shopee_buyer_id nullable precisely
@@ -436,7 +440,7 @@ async function followUpOnce(
       err instanceof Error ? err.message : String(err)
     }); left for a later run.`;
     console.error(`[follow-up] ${detail}`);
-    await recordError(supabase, row.id, detail);
+    await recordPreClaimFailure(supabase, row, detail);
     summary.failed += 1;
     summary.details.push(detail);
     return;
@@ -464,7 +468,7 @@ async function followUpOnce(
   if (decision === "later") {
     const detail = `${orderSn}: order is ${orderStatus || "(no status)"}, not shipped/completed yet; left for a later run.`;
     console.info(`[follow-up] ${detail}`);
-    await recordError(supabase, row.id, detail);
+    await recordPreClaimFailure(supabase, row, detail);
     summary.skipped += 1;
     summary.details.push(detail);
     return;
@@ -473,7 +477,7 @@ async function followUpOnce(
   if (buyerUserId === null) {
     const detail = `${orderSn}: Shopee returned no buyer_user_id, so the follow-up cannot be addressed. Nothing was sent.`;
     console.error(`[follow-up] ${detail}`);
-    await recordError(supabase, row.id, detail);
+    await recordPreClaimFailure(supabase, row, detail);
     summary.failed += 1;
     summary.details.push(detail);
     return;
@@ -596,7 +600,41 @@ async function releaseLatch(
   summary.details.push(detail);
 }
 
-/** Record why, without touching the latch. */
+/**
+ * A failure BEFORE the claim (order detail unreadable, status not yet
+ * shippable, no buyer_user_id): record why AND count it as an attempt, so the
+ * candidate query's `.lt("follow_up_attempts", MAX_FOLLOW_UP_ATTEMPTS)`
+ * retires a row that keeps failing here, as it did when the claim (which
+ * increments the counter) ran first.
+ *
+ * Conditional on the latch still being open (review 2026-12-08): a
+ * concurrent run may have claimed the row since we read it, and an
+ * unconditional write would replace its FOLLOW_UP_CLAIM_MARKER — the one
+ * piece of evidence that a killed run left the row looking sent.
+ * Exported for tests. Never throws.
+ */
+export async function recordPreClaimFailure(
+  supabase: AdminClient,
+  row: Pick<PendingRow, "id" | "follow_up_attempts">,
+  detail: string,
+): Promise<void> {
+  const { error } = await supabase
+    .from("orders")
+    .update({
+      follow_up_error: detail,
+      follow_up_attempts: (row.follow_up_attempts ?? 0) + 1,
+    })
+    .eq("id", row.id)
+    .is("follow_up_sent_at", null);
+
+  if (error) {
+    console.error(
+      `[follow-up] could not record a pre-claim failure for order row ${row.id}: ${error.message}`,
+    );
+  }
+}
+
+/** Record why, without touching the latch. Only for a row THIS run has claimed. */
 async function recordError(
   supabase: AdminClient,
   orderRowId: string,

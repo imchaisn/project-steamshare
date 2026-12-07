@@ -41,6 +41,22 @@
  * caller claims and refreshes normally. A winner that dies between Shopee's
  * answer and the save is the one window this cannot close without moving the
  * refresh into the database itself.
+ *
+ * RELEASE AND TAKEOVER (review 2026-12-08, second pass). Nothing used to give
+ * the lease back, so one failed refresh (a Shopee error, the timeout, the
+ * network) or a claim whose answer was lost held every caller in the wait
+ * path for the whole lease, and a waiter never re-checked it. Now:
+ *   - the claim writes a timestamp THIS caller chose (claimAt), so the caller
+ *     can undo exactly its own claim: if the claim or the refresh throws, the
+ *     lease is released by putting updated_at back to the value it replaced,
+ *     conditional on it still being claimAt; the next caller claims at once;
+ *   - a waiter re-reads updated_at on every poll, and once the lease has
+ *     lapsed (or been released) with the old token still in place it takes
+ *     the claim path itself, once (depth-bounded), instead of waiting out its
+ *     whole budget and throwing.
+ * A lease is NOT released after Shopee answered but every save failed: the
+ * stored refresh token is spent then, and the recovery log line is the way
+ * back.
  */
 
 export interface StoredTokenRow {
@@ -54,8 +70,16 @@ export interface StoredTokenRow {
 
 export interface RefreshDeps {
   read: () => Promise<StoredTokenRow | null>;
-  /** Conditional update: true only if THIS caller moved updated_at. */
-  claim: (shopId: number, expectedUpdatedAt: string) => Promise<boolean>;
+  /**
+   * Conditional update `set updated_at = claimAt where updated_at =
+   * expectedUpdatedAt`: true only if THIS caller moved updated_at.
+   */
+  claim: (shopId: number, expectedUpdatedAt: string, claimAt: string) => Promise<boolean>;
+  /**
+   * Give a lease back: `set updated_at = restoreTo where updated_at =
+   * claimAt`. Best effort; may throw (the caller logs and carries on).
+   */
+  release: (shopId: number, claimAt: string, restoreTo: string) => Promise<void>;
   refresh: (
     refreshToken: string,
     shopId: number,
@@ -77,21 +101,34 @@ const SAVE_BACKOFF_MS = [0, 250, 1000];
 /**
  * Upper bound on one call to Shopee's refresh endpoint (enforced in
  * refreshShopToken, lib/shopee-auth.ts). Normally well under a second.
+ *
+ * 25 s, not 10 s (review 2026-12-08, second pass): the refresh token is
+ * single-use, so aborting a refresh that Shopee completes late throws away
+ * the only new pair and leaves the stored token spent (shop locked out until
+ * re-authorised). The timeout only exists to stop a call that never answers
+ * from holding its caller until the function is killed; it is sized to the
+ * callers' budgets (the cron routes run for up to 60 s), not to the usual
+ * sub-second answer.
  */
-export const REFRESH_TIMEOUT_MS = 10_000;
+export const REFRESH_TIMEOUT_MS = 25_000;
 /**
  * A claim younger than this means another caller's refresh is (or may be)
- * still running. Covers REFRESH_TIMEOUT_MS + the save retries with room to
- * spare; only a dead winner ever holds it to the end.
+ * still running. Covers REFRESH_TIMEOUT_MS + the save retries (~1.25 s of
+ * backoff plus three writes) with room to spare; only a dead winner ever
+ * holds it to the end, and a failed one releases it at once.
  */
-export const CLAIM_LEASE_MS = 30_000;
+export const CLAIM_LEASE_MS = 45_000;
 /**
  * How long a loser waits for the winner's save, in total (LOSER_POLLS x
- * LOSER_POLL_MS = 15 s): at least the refresh timeout plus the save retries,
- * so a slow but live refresh is waited out instead of failing every caller.
+ * LOSER_POLL_MS = 30 s): at least the refresh timeout, so a slow but live
+ * refresh is waited out instead of failing every caller. A released or
+ * lapsed lease ends the wait early (takeover).
  */
-const LOSER_POLLS = 30;
+const LOSER_POLLS = 60;
 const LOSER_POLL_MS = 500;
+export const LOSER_WAIT_MS = LOSER_POLLS * LOSER_POLL_MS;
+/** A waiter takes the claim path itself at most this many times. */
+const MAX_TAKEOVERS = 1;
 
 /**
  * True when `updatedAt` is a claim (or save) made less than CLAIM_LEASE_MS
@@ -107,6 +144,10 @@ export function claimLeaseActive(updatedAt: string, nowMs: number): boolean {
 }
 
 export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string> {
+  return attempt(deps, 0);
+}
+
+async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
   const stored = await deps.read();
   if (!stored) {
     throw new Error(
@@ -122,10 +163,19 @@ export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string
   // flight with the stored refresh token. Claiming again would spend that
   // single-use token a second time.
   if (claimLeaseActive(stored.updatedAt, deps.now())) {
-    return waitForOtherRefresh(deps, stored);
+    return waitForOtherRefresh(deps, stored, takeovers);
   }
 
-  const won = await deps.claim(stored.shopId, stored.updatedAt);
+  const claimAt = new Date(deps.now()).toISOString();
+  let won: boolean;
+  try {
+    won = await deps.claim(stored.shopId, stored.updatedAt, claimAt);
+  } catch (err) {
+    // The update may have applied with only the answer lost: undo exactly our
+    // own claim (if it is there) so nobody waits out a lease nobody holds.
+    await releaseLease(deps, stored, claimAt, err);
+    throw err;
+  }
   if (!won) {
     // Fail-safe: if updated_at did NOT move, nobody else claimed — the guard
     // itself matched nothing (e.g. a timestamp format mismatch). Refreshing
@@ -137,15 +187,23 @@ export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string
           `refreshing without the concurrency guard. Check the claim filter.`,
       );
     } else {
-      return waitForOtherRefresh(deps, stored);
+      return waitForOtherRefresh(deps, stored, takeovers);
     }
   }
 
-  const refreshed = await deps.refresh(stored.refreshToken, stored.shopId);
+  let refreshed: Awaited<ReturnType<RefreshDeps["refresh"]>>;
+  try {
+    refreshed = await deps.refresh(stored.refreshToken, stored.shopId);
+  } catch (err) {
+    // Only a claim we actually made is ours to give back (the fail-safe path
+    // above wrote nothing).
+    if (won) await releaseLease(deps, stored, claimAt, err);
+    throw err;
+  }
 
   let lastError: unknown = null;
-  for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt++) {
-    if (SAVE_BACKOFF_MS[attempt]) await deps.sleep(SAVE_BACKOFF_MS[attempt]);
+  for (let saveTry = 0; saveTry < SAVE_ATTEMPTS; saveTry++) {
+    if (SAVE_BACKOFF_MS[saveTry]) await deps.sleep(SAVE_BACKOFF_MS[saveTry]);
     try {
       await deps.save(stored.shopId, refreshed.accessToken, refreshed.refreshToken, refreshed.expireIn);
       return refreshed.accessToken;
@@ -176,7 +234,40 @@ export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string
   );
 }
 
-async function waitForOtherRefresh(deps: RefreshDeps, original: StoredTokenRow): Promise<string> {
+/**
+ * Undo this caller's claim after the claim or the refresh threw. Logs the
+ * claim timestamp either way, so the operator can match a later "invalid
+ * refresh_token" (a timed-out refresh Shopee completed anyway) to it.
+ * Never throws.
+ */
+async function releaseLease(
+  deps: RefreshDeps,
+  stored: StoredTokenRow,
+  claimAt: string,
+  cause: unknown,
+): Promise<void> {
+  const why = cause instanceof Error ? cause.message : String(cause);
+  try {
+    await deps.release(stored.shopId, claimAt, stored.updatedAt);
+    deps.log(
+      `[shopee-auth] token refresh claimed at ${claimAt} failed (${why}); lease released so the ` +
+        `next caller can retry. If later refreshes fail with an invalid refresh_token, Shopee ` +
+        `completed this one and the shop must be re-authorised.`,
+    );
+  } catch (err) {
+    deps.log(
+      `[shopee-auth] token refresh claimed at ${claimAt} failed (${why}) and the lease could not ` +
+        `be released (${err instanceof Error ? err.message : String(err)}); other callers wait ` +
+        `until it lapses (${CLAIM_LEASE_MS} ms).`,
+    );
+  }
+}
+
+async function waitForOtherRefresh(
+  deps: RefreshDeps,
+  original: StoredTokenRow,
+  takeovers: number,
+): Promise<string> {
   for (let poll = 0; poll <= LOSER_POLLS; poll++) {
     if (poll > 0) await deps.sleep(LOSER_POLL_MS);
     const now = deps.now();
@@ -185,6 +276,16 @@ async function waitForOtherRefresh(deps: RefreshDeps, original: StoredTokenRow):
     if (current && current.accessTokenExpiresAt.getTime() - now > STILL_VALID_MARGIN_MS) {
       // Not refreshed yet, but the old token is still genuinely valid.
       return current.accessToken;
+    }
+    if (
+      poll > 0 &&
+      current &&
+      takeovers < MAX_TAKEOVERS &&
+      !claimLeaseActive(current.updatedAt, now)
+    ) {
+      // The winner released its lease (failed) or died and let it lapse, and
+      // the token is still the old one: nobody is refreshing. Claim it.
+      return attempt(deps, takeovers + 1);
     }
   }
   throw new Error(

@@ -53,3 +53,30 @@ test("a known-device marker from another secret, or too old, is rejected", async
   assert.equal(await verifyKnownDevice(old, SECRET, now), false);
   assert.equal(await verifyKnownDevice("", SECRET), false);
 });
+
+/* ── Known-device marker, second pass (review 2026-12-08) ── */
+import { shouldRefreshKnownDevice } from "./auth.ts";
+
+test("a known-device marker lives no longer than a session (it is refreshed while in use)", () => {
+  assert.ok(KNOWN_DEVICE_MAX_AGE <= COOKIE_MAX_AGE);
+});
+
+test("bumping the generation revokes every marker without touching sessions", async () => {
+  const now = Date.now();
+  const kd = await signKnownDevice(SECRET, now, "1");
+  assert.equal(await verifyKnownDevice(kd, SECRET, now, "1"), true);
+  assert.equal(await verifyKnownDevice(kd, SECRET, now, "2"), false);
+  // Default generation (unset) and an explicit one never cross-verify.
+  assert.equal(await verifyKnownDevice(await signKnownDevice(SECRET, now, ""), SECRET, now, "1"), false);
+  const session = await signSession(SECRET, now);
+  assert.equal(await verifySession(session, SECRET, now), true);
+});
+
+test("the marker is (re)issued on admin page views with a valid session, nowhere else", () => {
+  assert.equal(shouldRefreshKnownDevice("GET", "/admin"), true);
+  assert.equal(shouldRefreshKnownDevice("GET", "/admin/orders"), true);
+  assert.equal(shouldRefreshKnownDevice("POST", "/admin/orders"), false);
+  assert.equal(shouldRefreshKnownDevice("GET", "/api/admin/accounts"), false);
+  assert.equal(shouldRefreshKnownDevice("GET", "/administrator"), false);
+  assert.equal(shouldRefreshKnownDevice("GET", "/"), false);
+});

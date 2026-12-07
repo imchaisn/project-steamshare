@@ -85,20 +85,46 @@ export async function verifySession(
 }
 
 /* ── Known-device marker (review 2026-12-08) ─────────────────────────────
- * Set by a SUCCESSFUL admin login and sent back only to /api/auth/*. It grants
- * nothing on its own — it is not a session, and verifySession() rejects it
- * (different payload prefix). Its one use: lib/login-throttle.ts exempts a
- * browser carrying it from the GLOBAL failed-login cap, so a spray from many
- * addresses cannot lock the owner out of /admin. The per-IP cap still applies.
+ * Sent back only to /api/auth/*. It grants nothing on its own — it is not a
+ * session, and verifySession() rejects it (different payload prefix). Its one
+ * use: lib/login-throttle.ts counts a login carrying it in its OWN small
+ * shared bucket (login:kd, LOGIN_MAX_FAILURES_DEVICE) instead of the global
+ * one, so a spray from many addresses cannot lock the owner out of /admin,
+ * while a stolen marker still buys only a bounded number of guesses.
+ *
+ * Second pass (review 2026-12-08):
+ *   - Lifetime is the session's (30 days), not 180: a copied marker no longer
+ *     outlives the session it came with by months. It is SLIDING: proxy.ts
+ *     re-issues it on every admin page view made with a valid session
+ *     (shouldRefreshKnownDevice), so an owner who uses /admin keeps it, and
+ *     an owner whose session predates the marker gets one on his next visit
+ *     without having to log in.
+ *   - Logout clears it (app/api/auth/logout).
+ *   - Revocable on its own: the HMAC also covers KNOWN_DEVICE_GENERATION (an
+ *     optional env value, default empty). Changing it invalidates every
+ *     marker without rotating AUTH_SECRET, which would also end every session.
  */
 export const KNOWN_DEVICE_COOKIE = "steamshare_known_device";
-export const KNOWN_DEVICE_MAX_AGE = 60 * 60 * 24 * 180; // 180 days
+export const KNOWN_DEVICE_MAX_AGE = COOKIE_MAX_AGE; // 30 days, sliding (see above)
 export const KNOWN_DEVICE_COOKIE_PATH = "/api/auth";
 
-export async function signKnownDevice(secret: string, nowMs: number = Date.now()): Promise<string> {
+function knownDeviceGeneration(): string {
+  return (typeof process !== "undefined" ? process.env.KNOWN_DEVICE_GENERATION : undefined) ?? "";
+}
+
+/** What the HMAC covers: the cookie payload plus the current generation. */
+function knownDeviceSigned(payload: string, generation: string) {
+  return enc.encode(`${payload}|gen=${generation}`);
+}
+
+export async function signKnownDevice(
+  secret: string,
+  nowMs: number = Date.now(),
+  generation: string = knownDeviceGeneration(),
+): Promise<string> {
   const payload = `kd1.${nowMs}`;
   const key = await importKey(secret);
-  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
+  const sigBuf = await crypto.subtle.sign("HMAC", key, knownDeviceSigned(payload, generation));
   return `${payload}.${hex(sigBuf)}`;
 }
 
@@ -106,6 +132,7 @@ export async function verifyKnownDevice(
   value: string,
   secret: string,
   nowMs: number = Date.now(),
+  generation: string = knownDeviceGeneration(),
 ): Promise<boolean> {
   if (!value || !secret) return false;
   const lastDot = value.lastIndexOf(".");
@@ -120,10 +147,36 @@ export async function verifyKnownDevice(
   if (nowMs - issuedAt > KNOWN_DEVICE_MAX_AGE * 1000) return false;
   try {
     const key = await importKey(secret);
-    return await crypto.subtle.verify("HMAC", key, unhex(sigHex), enc.encode(payload));
+    return await crypto.subtle.verify(
+      "HMAC",
+      key,
+      unhex(sigHex),
+      knownDeviceSigned(payload, generation),
+    );
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether proxy.ts should (re)issue the known-device marker on this request,
+ * given that it carries a valid session: admin PAGE views only (GET /admin or
+ * /admin/...). Not API calls, so programmatic callers never collect one.
+ */
+export function shouldRefreshKnownDevice(method: string, pathname: string): boolean {
+  if (method.toUpperCase() !== "GET") return false;
+  return pathname === "/admin" || pathname.startsWith("/admin/");
+}
+
+/** Cookie attributes for the known-device marker (set and cleared alike). */
+export function knownDeviceCookieOptions(maxAge: number = KNOWN_DEVICE_MAX_AGE) {
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict" as const,
+    maxAge,
+    path: KNOWN_DEVICE_COOKIE_PATH,
+  };
 }
 
 /** Verify the x-api-secret header for programmatic callers. */

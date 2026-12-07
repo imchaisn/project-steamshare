@@ -19,6 +19,8 @@ import { getValidAccessTokenWith, REFRESH_TIMEOUT_MS } from "@/lib/shopee-token-
  * these calls had none, so a hung refresh held its caller until the function
  * was killed, and other callers' waits could not be sized against it). The
  * refresh claim's lease (CLAIM_LEASE_MS) is sized to outlast this timeout.
+ * The timeout is generous (REFRESH_TIMEOUT_MS, 25 s) on purpose: aborting a
+ * refresh Shopee completes late discards the rotated single-use token.
  */
 async function postTokenEndpoint(url: string, body: unknown, what: string): Promise<Response> {
   try {
@@ -265,16 +267,27 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
 export async function getValidAccessToken(shopId?: number): Promise<string> {
   return getValidAccessTokenWith({
     read: () => getStoredShopToken(shopId),
-    claim: async (id, expectedUpdatedAt) => {
+    claim: async (id, expectedUpdatedAt, claimAt) => {
       const supabase = createAdminClient();
       const { data, error } = await supabase
         .from("shopee_auth")
-        .update({ updated_at: new Date().toISOString() })
+        .update({ updated_at: claimAt })
         .eq("shop_id", id)
         .eq("updated_at", expectedUpdatedAt)
         .select("shop_id");
       if (error) throw new Error(`Failed to claim the Shopee token refresh: ${error.message}`);
       return Boolean(data && data.length > 0);
+    },
+    // Undo only our own claim: a save (new token) or another caller's claim
+    // has moved updated_at off claimAt and is left alone.
+    release: async (id, claimAt, restoreTo) => {
+      const supabase = createAdminClient();
+      const { error } = await supabase
+        .from("shopee_auth")
+        .update({ updated_at: restoreTo })
+        .eq("shop_id", id)
+        .eq("updated_at", claimAt);
+      if (error) throw new Error(`Failed to release the Shopee token refresh claim: ${error.message}`);
     },
     refresh: refreshShopToken,
     save: saveShopToken,

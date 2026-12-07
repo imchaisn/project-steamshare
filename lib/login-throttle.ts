@@ -24,10 +24,32 @@
  *     can pass per window, whatever the concurrency.
  *   - THE OWNER CANNOT BE LOCKED OUT BY THE GLOBAL CAP. It used to block every
  *     caller, the owner's correct password included, for as long as a spray
- *     kept it topped up (~7 requests a minute). A request carrying a valid
- *     x-api-secret, or the signed known-device cookie a successful login
- *     sets (lib/auth.ts), is exempt from the GLOBAL cap only. The per-IP cap
- *     still applies to everyone, and the global cap still stops anyone else.
+ *     kept it topped up (~7 requests a minute). Callers now come in three
+ *     tiers (LoginTier), each with its own SHARED bucket next to the per-IP
+ *     one:
+ *       untrusted — login:*  capped at LOGIN_MAX_FAILURES_GLOBAL;
+ *       device    — login:kd capped at LOGIN_MAX_FAILURES_DEVICE: a browser
+ *                   carrying the signed known-device cookie (lib/auth.ts). A
+ *                   spray from untrusted callers cannot fill this bucket, so
+ *                   it cannot lock the owner out; and a STOLEN marker buys
+ *                   only this small bounded number of guesses, not unlimited
+ *                   distributed guessing (review 2026-12-08, second pass:
+ *                   the marker used to skip every shared cap);
+ *       api       — a valid x-api-secret: no shared cap (a holder of
+ *                   API_SECRET already passes the proxy on every admin route).
+ *     The per-IP cap applies to every tier.
+ *
+ * ESCAPE HATCH. If the owner is locked out anyway (no marker on this device,
+ * or the login:kd bucket was filled by a stolen marker), clear a bucket with
+ * API_SECRET:
+ *   DELETE /api/admin/rate-limit?ip=login:*      (untrusted shared bucket)
+ *   DELETE /api/admin/rate-limit?ip=login:kd     (known-device shared bucket)
+ *   DELETE /api/admin/rate-limit?ip=login:1.2.3.4   (one IPv4 address)
+ *   DELETE /api/admin/rate-limit?ip=login:2001:db8:1:2::/64  (an IPv6 /64:
+ *          the key is login:<first four groups, leading zeros dropped>::/64,
+ *          see ipBucketKey; URL-encode it)
+ * with header `x-api-secret: <API_SECRET>`. A login request carrying that
+ * header is itself exempt from both shared caps.
  *   - IPv6 is bucketed per /64, so one cheap VPS cannot rotate through 2^64
  *     per-address buckets.
  *
@@ -38,9 +60,24 @@
 export const LOGIN_WINDOW_SECONDS = 15 * 60;
 export const LOGIN_MAX_FAILURES_PER_IP = 10;
 export const LOGIN_MAX_FAILURES_GLOBAL = 100;
+/** Shared cap for callers carrying the known-device marker (tier "device"). */
+export const LOGIN_MAX_FAILURES_DEVICE = 20;
 export const LOGIN_BUCKET_PREFIX = "login:";
-/** All failed logins also land in this one bucket, for the global cap. */
+/** Untrusted and api-tier failed logins also land here, for the global cap. */
 export const LOGIN_GLOBAL_BUCKET = "login:*";
+/** Known-device failed logins land here instead of login:*. */
+export const LOGIN_DEVICE_BUCKET = "login:kd";
+
+/**
+ * Who is asking. "device": a valid known-device cookie; "api": a valid
+ * x-api-secret header; "untrusted": everyone else.
+ */
+export type LoginTier = "untrusted" | "device" | "api";
+
+/** The shared (all-addresses) bucket a tier's failures are counted in. */
+export function sharedBucketFor(tier: LoginTier): string {
+  return tier === "device" ? LOGIN_DEVICE_BUCKET : LOGIN_GLOBAL_BUCKET;
+}
 
 /**
  * The per-address key: IPv4 as-is, IPv6 reduced to its /64 (one customer's
@@ -91,17 +128,19 @@ export type LoginBlock = "ip" | "global" | null;
 
 /**
  * Decide on counts that INCLUDE this attempt's own reserved row (so the
- * N+1th attempt is the first one blocked, same as loginBlocked). A trusted
- * caller (valid x-api-secret or known-device cookie) skips the global cap
- * only.
+ * N+1th attempt is the first one blocked, same as loginBlocked). The second
+ * count is the tier's shared bucket (sharedBucketFor): login:* capped at
+ * LOGIN_MAX_FAILURES_GLOBAL for "untrusted", login:kd capped at
+ * LOGIN_MAX_FAILURES_DEVICE for "device", and no shared cap for "api".
  */
 export function loginBlockedReserved(
   failuresFromIpIncludingSelf: number,
-  failuresGlobalIncludingSelf: number,
-  trusted: boolean,
+  failuresSharedIncludingSelf: number,
+  tier: LoginTier,
 ): LoginBlock {
   if (failuresFromIpIncludingSelf > LOGIN_MAX_FAILURES_PER_IP) return "ip";
-  if (!trusted && failuresGlobalIncludingSelf > LOGIN_MAX_FAILURES_GLOBAL) return "global";
+  if (tier === "untrusted" && failuresSharedIncludingSelf > LOGIN_MAX_FAILURES_GLOBAL) return "global";
+  if (tier === "device" && failuresSharedIncludingSelf > LOGIN_MAX_FAILURES_DEVICE) return "global";
   return null;
 }
 
@@ -167,9 +206,10 @@ export interface LoginReservation {
  */
 export async function reserveLoginAttempt(
   ip: string,
-  options: { trusted?: boolean } = {},
+  options: { tier?: LoginTier } = {},
 ): Promise<LoginReservation> {
-  const trusted = options.trusted === true;
+  const tier: LoginTier = options.tier ?? "untrusted";
+  const shared = sharedBucketFor(tier);
   let reservedIds: string[] = [];
   try {
     const supabase = await client();
@@ -177,7 +217,7 @@ export async function reserveLoginAttempt(
       .from("lookup_attempts")
       .insert([
         { ip: loginBucketFor(ip), order_id: null, outcome: "failure" },
-        { ip: LOGIN_GLOBAL_BUCKET, order_id: null, outcome: "failure" },
+        { ip: shared, order_id: null, outcome: "failure" },
       ])
       .select("id");
     if (error) throw error;
@@ -186,16 +226,16 @@ export async function reserveLoginAttempt(
   } catch (err) {
     console.error("[login-throttle] could not reserve, falling back to count-only:", err);
     if (reservedIds.length > 0) await clearLoginReservation(reservedIds);
-    const blocked = await isLoginThrottled(ip, { trusted });
+    const blocked = await isLoginThrottled(ip, { tier });
     return { blocked: blocked ? "ip" : null, reservedIds: [] };
   }
 
   try {
-    const [fromIp, global] = await Promise.all([
+    const [fromIp, sharedCount] = await Promise.all([
       countFailures(loginBucketFor(ip)),
-      countFailures(LOGIN_GLOBAL_BUCKET),
+      countFailures(shared),
     ]);
-    const blocked = loginBlockedReserved(fromIp, global, trusted);
+    const blocked = loginBlockedReserved(fromIp, sharedCount, tier);
     if (blocked) {
       await clearLoginReservation(reservedIds);
       return { blocked, reservedIds: [] };
@@ -228,29 +268,29 @@ export async function clearLoginReservation(ids: string[]): Promise<void> {
  */
 export async function isLoginThrottled(
   ip: string,
-  options: { trusted?: boolean } = {},
+  options: { tier?: LoginTier } = {},
 ): Promise<boolean> {
+  const tier: LoginTier = options.tier ?? "untrusted";
   try {
-    const [fromIp, global] = await Promise.all([
+    const [fromIp, sharedCount] = await Promise.all([
       countFailures(loginBucketFor(ip)),
-      countFailures(LOGIN_GLOBAL_BUCKET),
+      countFailures(sharedBucketFor(tier)),
     ]);
-    return options.trusted === true
-      ? fromIp >= LOGIN_MAX_FAILURES_PER_IP
-      : loginBlocked(fromIp, global);
+    // Existing rows only (this attempt not included), hence +1.
+    return loginBlockedReserved(fromIp + 1, sharedCount + 1, tier) !== null;
   } catch (err) {
     console.error("[login-throttle] check failed, failing open:", err);
     return false;
   }
 }
 
-/** Record one failed login in both buckets. Never throws. */
-export async function recordLoginFailure(ip: string): Promise<void> {
+/** Record one failed login in its per-IP and shared buckets. Never throws. */
+export async function recordLoginFailure(ip: string, tier: LoginTier = "untrusted"): Promise<void> {
   try {
     const supabase = await client();
     const { error } = await supabase.from("lookup_attempts").insert([
       { ip: loginBucketFor(ip), order_id: null, outcome: "failure" },
-      { ip: LOGIN_GLOBAL_BUCKET, order_id: null, outcome: "failure" },
+      { ip: sharedBucketFor(tier), order_id: null, outcome: "failure" },
     ]);
     if (error) throw error;
   } catch (err) {

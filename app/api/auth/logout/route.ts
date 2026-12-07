@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { COOKIE_NAME } from "@/lib/auth";
+import { COOKIE_NAME, KNOWN_DEVICE_COOKIE, knownDeviceCookieOptions } from "@/lib/auth";
 import { isSameOriginRequest } from "@/lib/same-origin";
 
 /**
@@ -23,5 +23,9 @@ export async function POST(request: Request) {
     maxAge: 0,
     path: "/",
   });
+  // Also drop the known-device marker (review 2026-12-08): logging out on a
+  // borrowed or shared PC must not leave it behind. Same path it was set on,
+  // or the browser keeps it.
+  response.cookies.set(KNOWN_DEVICE_COOKIE, "", knownDeviceCookieOptions(0));
   return response;
 }
