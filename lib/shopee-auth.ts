@@ -12,6 +12,36 @@
 
 import { createAdminClient } from "@/utils/supabase/admin";
 import { encrypt, decrypt } from "@/lib/encryption";
+import { getValidAccessTokenWith, REFRESH_TIMEOUT_MS } from "@/lib/shopee-token-refresh";
+
+/**
+ * POST to a Shopee token endpoint with a hard timeout (review 2026-12-08:
+ * these calls had none, so a hung refresh held its caller until the function
+ * was killed, and other callers' waits could not be sized against it). The
+ * refresh claim's lease (CLAIM_LEASE_MS) is sized to outlast this timeout.
+ * The timeout is generous (REFRESH_TIMEOUT_MS, 25 s) on purpose: aborting a
+ * refresh Shopee completes late discards the rotated single-use token.
+ */
+async function postTokenEndpoint(url: string, body: unknown, what: string): Promise<Response> {
+  try {
+    return await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const name = (err as { name?: string } | null)?.name;
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new Error(
+        `Shopee ${what} timed out after ${REFRESH_TIMEOUT_MS} ms. If Shopee processed it anyway, ` +
+          `the stored refresh token may now be spent; if later calls fail with an invalid ` +
+          `refresh_token, re-authorise the shop.`,
+      );
+    }
+    throw err;
+  }
+}
 
 const enc = new TextEncoder();
 
@@ -130,11 +160,11 @@ export async function exchangeCodeForToken(
   const partnerId = requireEnv("SHOPEE_PARTNER_ID");
   const url = `${TOKEN_HOST}${path}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, shop_id: shopId, partner_id: Number(partnerId) }),
-  });
+  const res = await postTokenEndpoint(
+    url,
+    { code, shop_id: shopId, partner_id: Number(partnerId) },
+    "GetAccessToken",
+  );
   const data = (await res.json()) as TokenResponse;
   if (data.error) {
     throw new Error(`Shopee GetAccessToken failed: ${data.error} — ${data.message}`);
@@ -152,11 +182,11 @@ export async function refreshShopToken(
   const partnerId = requireEnv("SHOPEE_PARTNER_ID");
   const url = `${TOKEN_HOST}${path}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ refresh_token: refreshToken, partner_id: Number(partnerId), shop_id: shopId }),
-  });
+  const res = await postTokenEndpoint(
+    url,
+    { refresh_token: refreshToken, partner_id: Number(partnerId), shop_id: shopId },
+    "RefreshAccessToken",
+  );
   const data = (await res.json()) as TokenResponse;
   if (data.error) {
     throw new Error(`Shopee RefreshAccessToken failed: ${data.error} — ${data.message}`);
@@ -194,6 +224,8 @@ interface StoredShopToken {
   refreshToken: string;
   accessTokenExpiresAt: Date;
   refreshTokenExpiresAt: Date;
+  /** Raw updated_at as stored — the refresh claim compares against it. */
+  updatedAt: string;
 }
 
 /**
@@ -214,6 +246,7 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
     refreshToken: await decrypt(data.refresh_token_enc),
     accessTokenExpiresAt: new Date(data.access_token_expires_at),
     refreshTokenExpiresAt: new Date(data.refresh_token_expires_at),
+    updatedAt: String(data.updated_at),
   };
 }
 
@@ -223,25 +256,47 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
  * access_token window is only 4h, so calls that don't check this will
  * intermittently fail auth for no visible reason).
  *
- * NOTE: refresh_token is single-use and rotates on every refresh call
- * (spec §1.6) — concurrent callers of this function will race and can
- * invalidate each other's refresh. Fine for Steamshare's current traffic;
- * revisit with a lock/single-writer job if refresh calls ever overlap.
+ * refresh_token is single-use and rotates on every refresh (spec §1.6), and
+ * the webhook, chat sweep, follow-up and boost jobs all call this. The
+ * refresh is therefore CLAIMED with a conditional update on updated_at, and
+ * a claim younger than CLAIM_LEASE_MS is honoured as a lease (other callers
+ * wait instead of claiming again), so only one caller refreshes; the save is
+ * retried — see
+ * lib/shopee-token-refresh.ts (finding 2026-12-08).
  */
 export async function getValidAccessToken(shopId?: number): Promise<string> {
-  const stored = await getStoredShopToken(shopId);
-  if (!stored) {
-    throw new Error(
-      "No Shopee shop token on file — complete the authorization flow first (see /api/admin/shopee/auth-url).",
-    );
-  }
-
-  const bufferMs = 15 * 60 * 1000;
-  if (stored.accessTokenExpiresAt.getTime() - Date.now() > bufferMs) {
-    return stored.accessToken;
-  }
-
-  const refreshed = await refreshShopToken(stored.refreshToken, stored.shopId);
-  await saveShopToken(stored.shopId, refreshed.accessToken, refreshed.refreshToken, refreshed.expireIn);
-  return refreshed.accessToken;
+  return getValidAccessTokenWith({
+    read: () => getStoredShopToken(shopId),
+    claim: async (id, expectedUpdatedAt, claimAt) => {
+      const supabase = createAdminClient();
+      const { data, error } = await supabase
+        .from("shopee_auth")
+        .update({ updated_at: claimAt })
+        .eq("shop_id", id)
+        .eq("updated_at", expectedUpdatedAt)
+        .select("shop_id");
+      if (error) throw new Error(`Failed to claim the Shopee token refresh: ${error.message}`);
+      return Boolean(data && data.length > 0);
+    },
+    // Undo only our own claim: a save (new token) or another caller's claim
+    // has moved updated_at off claimAt and is left alone. Returns whether a
+    // row matched, so the log can tell "released" from "nothing to release".
+    release: async (id, claimAt, restoreTo) => {
+      const supabase = createAdminClient();
+      const { data, error } = await supabase
+        .from("shopee_auth")
+        .update({ updated_at: restoreTo })
+        .eq("shop_id", id)
+        .eq("updated_at", claimAt)
+        .select("shop_id");
+      if (error) throw new Error(`Failed to release the Shopee token refresh claim: ${error.message}`);
+      return Boolean(data && data.length > 0);
+    },
+    refresh: refreshShopToken,
+    save: saveShopToken,
+    encrypt,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    now: () => Date.now(),
+    log: (line) => console.error(line),
+  });
 }

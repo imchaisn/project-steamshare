@@ -79,7 +79,7 @@ export const FOLLOW_UP_MAX_AGE_DAYS = 25;
 
 /**
  * Give up after this many attempts on one order. The counter is incremented
- * on claim, so a row that fails for a structural reason (deleted buyer, chat
+ * on claim and on a failure just before it (recordPreClaimFailure), so a row that fails for a structural reason (deleted buyer, chat
  * permission revoked) drops out of the query after three nights instead of
  * costing two Shopee API calls a night until it ages out.
  */
@@ -92,6 +92,71 @@ const DEFAULT_BATCH_LIMIT = 25;
  * than the batch: undelivered orders in the window are read and then dropped.
  */
 const CANDIDATE_SCAN_LIMIT = 200;
+
+/**
+ * The route's maxDuration (app/api/cron/follow-up/route.ts).
+ */
+export const FOLLOW_UP_MAX_DURATION_MS = 60_000;
+
+/**
+ * Worst case from a claim to a settled send, which is the only stretch where
+ * a kill by Vercel leaves a row that looks sent forever.
+ *
+ * Since review 2026-12-08 the order-detail read (15 s timeout, plus a possible
+ * token refresh) happens BEFORE the claim, so only the send sits inside this
+ * window: sendBuyerMessage makes up to 3 attempts, each under a 10 s timeout
+ * (a timeout itself is never retried), with backoff capped at 3 s + jitter
+ * between them, plus a token read and two small DB writes. 40 s covers
+ * 3 x 10 s + 2 x ~3.5 s with room for the writes.
+ */
+export const FOLLOW_UP_SEND_WORST_CASE_MS = 40_000;
+
+/**
+ * Wall-clock budget for CLAIMING: no new row is claimed once this much of the
+ * run has passed, so even a worst-case send finishes before the function is
+ * killed. Rows left over wait for the next run. (It was 40 s, which assumed a
+ * 10 s ceiling on every call; the detail read is 15 s and the send can retry.)
+ */
+export const FOLLOW_UP_RUN_BUDGET_MS = FOLLOW_UP_MAX_DURATION_MS - FOLLOW_UP_SEND_WORST_CASE_MS;
+
+export function withinRunBudget(startedAtMs: number, nowMs: number): boolean {
+  return nowMs - startedAtMs <= FOLLOW_UP_RUN_BUDGET_MS;
+}
+
+/**
+ * Written to follow_up_error at claim time and cleared once the send is
+ * settled. A row that still carries it was claimed by a run that died before
+ * it could send — visible, instead of indistinguishable from a success.
+ */
+export const FOLLOW_UP_CLAIM_MARKER =
+  "claimed; send pending (if this stays, the run was killed before sending)";
+
+/**
+ * Whether an order's CURRENT Shopee status allows the follow-up.
+ *
+ * The message asks the buyer to tap "Order Received" and rate. That is only
+ * sensible once the order is shipped and not in dispute:
+ *   - send  — SHIPPED, TO_CONFIRM_RECEIVE, COMPLETED.
+ *   - never — IN_CANCEL, TO_RETURN, CANCELLED. Asking for a rating during a
+ *             cancel/return is the surest way to a 1-star review and reads
+ *             badly in a Shopee dispute. Latched as done without sending.
+ *   - later — anything else (not shipped yet, or a status we do not know).
+ *             Left for a later run; each such run counts one attempt
+ *             (recordPreClaimFailure), so the attempt cap retires it.
+ * Finding 2026-12-08: the status was fetched and never checked.
+ */
+export type FollowUpStatusDecision = "send" | "never" | "later";
+
+export function followUpStatusDecision(orderStatus: string): FollowUpStatusDecision {
+  const status = orderStatus.trim().toUpperCase();
+  if (status === "SHIPPED" || status === "TO_CONFIRM_RECEIVE" || status === "COMPLETED") {
+    return "send";
+  }
+  if (status === "IN_CANCEL" || status === "TO_RETURN" || status === "CANCELLED") {
+    return "never";
+  }
+  return "later";
+}
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -187,6 +252,9 @@ interface PendingRow {
  * the guarantee has to be enforced by the database, not by an in-process
  * check.
  *
+ *   0. READ the order detail from Shopee (buyer id, status) — before the
+ *      claim, so the claim-to-send window holds only the send (review
+ *      2026-12-08) and no claim is made after FOLLOW_UP_RUN_BUDGET_MS.
  *   1. CLAIM with a conditional update (`where id = $1 and
  *      follow_up_sent_at is null`). Postgres serialises the two updates, so
  *      exactly one of two concurrent runners matches a row.
@@ -210,6 +278,8 @@ export async function sendPendingFollowUps(options?: {
   const now = options?.now ?? new Date();
   const limit = options?.limit ?? DEFAULT_BATCH_LIMIT;
   const summary: FollowUpRunSummary = { scanned: 0, sent: 0, failed: 0, skipped: 0, alreadyReviewed: 0, details: [] };
+  // Measured from the very start, so slow review lookups count against it too.
+  const startedAtMs = Date.now();
 
   const supabase = await getAdminClient();
   const { AUTOMATED_ORDER_SOURCE } = await import("./fulfillment");
@@ -311,8 +381,13 @@ export async function sendPendingFollowUps(options?: {
   }
 
   for (const row of rows) {
+    if (!withinRunBudget(startedAtMs, Date.now())) {
+      summary.skipped += 1;
+      summary.details.push(`${row.shopee_order_id}: run time budget used up; left for the next run.`);
+      continue;
+    }
     try {
-      await followUpOnce(supabase, row, now, summary);
+      await followUpOnce(supabase, row, now, summary, startedAtMs);
     } catch (err) {
       // Defensive: followUpOnce is written not to throw, but a single
       // unexpected row must not cost the rest of the batch.
@@ -333,16 +408,96 @@ async function followUpOnce(
   row: PendingRow,
   now: Date,
   summary: FollowUpRunSummary,
+  startedAtMs: number,
 ): Promise<void> {
   const orderSn = row.shopee_order_id;
 
-  // ── 1. Claim ────────────────────────────────────────────────────────────
+  // ── 1. Who is this addressed to, and is it still worth asking? ─────────
+  // Read BEFORE claiming (review 2026-12-08): this call has a 15 s timeout
+  // plus a possible token refresh, and while it sat between the claim and
+  // the send a slow answer could push the send past maxDuration, leaving a
+  // row that looked sent forever. Nothing is claimed yet, so a failure here
+  // needs no release. It still COUNTS as an attempt (recordPreClaimFailure),
+  // so a row that can never get past this point is retired by the attempt
+  // cap after MAX_FOLLOW_UP_ATTEMPTS runs instead of being re-read nightly
+  // until it ages out (review 2026-12-08).
+  //
+  // Re-read from Shopee rather than from our own row: `orders` has never
+  // stored a buyer user id (0008 made shopee_buyer_id nullable precisely
+  // because the automated path has none), and adding that write to the
+  // fulfilment insert would have put a new schema dependency in the money
+  // path. One extra call on a daily batch of a handful of orders is the
+  // cheaper trade by a wide margin.
+  let buyerUserId: number | null = null;
+  let orderStatus = "";
+  try {
+    const { getOrderDetail } = await import("./shopee-api");
+    const detail = await getOrderDetail(orderSn);
+    buyerUserId = detail.buyerUserId;
+    orderStatus = detail.orderStatus;
+  } catch (err) {
+    const detail = `${orderSn}: could not read the order detail to find the buyer (${
+      err instanceof Error ? err.message : String(err)
+    }); left for a later run.`;
+    console.error(`[follow-up] ${detail}`);
+    await recordPreClaimFailure(supabase, row, detail);
+    summary.failed += 1;
+    summary.details.push(detail);
+    return;
+  }
+
+  // ── 1b. Is the order in a state where asking makes sense? ──────────────
+  const decision = followUpStatusDecision(orderStatus);
+  if (decision === "never") {
+    const note = `order is ${orderStatus} (cancel/return); not asked`;
+    console.info(`[follow-up] ${orderSn}: ${note}`);
+    // Latch it as done so it never comes back. Conditional on the latch still
+    // being open, like the claim below, so a concurrent run is not disturbed.
+    const { error: latchError } = await supabase
+      .from("orders")
+      .update({ follow_up_sent_at: now.toISOString(), follow_up_error: note })
+      .eq("id", row.id)
+      .is("follow_up_sent_at", null);
+    if (latchError) {
+      console.error(`[follow-up] ${orderSn}: could not latch as not-asked (${latchError.message})`);
+    }
+    summary.skipped += 1;
+    summary.details.push(`${orderSn}: ${note}`);
+    return;
+  }
+  if (decision === "later") {
+    const detail = `${orderSn}: order is ${orderStatus || "(no status)"}, not shipped/completed yet; left for a later run.`;
+    console.info(`[follow-up] ${detail}`);
+    await recordPreClaimFailure(supabase, row, detail);
+    summary.skipped += 1;
+    summary.details.push(detail);
+    return;
+  }
+
+  if (buyerUserId === null) {
+    const detail = `${orderSn}: Shopee returned no buyer_user_id, so the follow-up cannot be addressed. Nothing was sent.`;
+    console.error(`[follow-up] ${detail}`);
+    await recordPreClaimFailure(supabase, row, detail);
+    summary.failed += 1;
+    summary.details.push(detail);
+    return;
+  }
+
+  // The detail read may have taken a while: re-check the budget right before
+  // claiming, so a worst-case send still finishes inside maxDuration.
+  if (!withinRunBudget(startedAtMs, Date.now())) {
+    summary.skipped += 1;
+    summary.details.push(`${orderSn}: run time budget used up; left for the next run.`);
+    return;
+  }
+
+  // ── 2. Claim ────────────────────────────────────────────────────────────
   const { data: claimed, error: claimError } = await supabase
     .from("orders")
     .update({
       follow_up_sent_at: now.toISOString(),
       follow_up_attempts: (row.follow_up_attempts ?? 0) + 1,
-      follow_up_error: null,
+      follow_up_error: FOLLOW_UP_CLAIM_MARKER,
     })
     .eq("id", row.id)
     .is("follow_up_sent_at", null)
@@ -363,34 +518,6 @@ async function followUpOnce(
     return;
   }
 
-  // ── 2. Who is this addressed to? ────────────────────────────────────────
-  // Re-read from Shopee rather than from our own row: `orders` has never
-  // stored a buyer user id (0008 made shopee_buyer_id nullable precisely
-  // because the automated path has none), and adding that write to the
-  // fulfilment insert would have put a new schema dependency in the money
-  // path. One extra call on a daily batch of a handful of orders is the
-  // cheaper trade by a wide margin.
-  let buyerUserId: number | null = null;
-  try {
-    const { getOrderDetail } = await import("./shopee-api");
-    const detail = await getOrderDetail(orderSn);
-    buyerUserId = detail.buyerUserId;
-  } catch (err) {
-    const detail = `${orderSn}: could not read the order detail to find the buyer (${
-      err instanceof Error ? err.message : String(err)
-    }); released for a later run.`;
-    console.error(`[follow-up] ${detail}`);
-    await releaseLatch(supabase, row.id, detail, summary, "failed");
-    return;
-  }
-
-  if (buyerUserId === null) {
-    const detail = `${orderSn}: Shopee returned no buyer_user_id, so the follow-up cannot be addressed. Nothing was sent.`;
-    console.error(`[follow-up] ${detail}`);
-    await releaseLatch(supabase, row.id, detail, summary, "failed");
-    return;
-  }
-
   // ── 3. Send ─────────────────────────────────────────────────────────────
   const { sendBuyerMessage } = await import("./shopee-chat");
   const result = await sendBuyerMessage({
@@ -402,6 +529,8 @@ async function followUpOnce(
   // ── 4. Keep or release ──────────────────────────────────────────────────
   if (result.sent) {
     console.info(`[follow-up] ${orderSn} sent: ${result.detail}`);
+    // Clear the claim marker: the send is settled.
+    await recordError(supabase, row.id, null);
     summary.sent += 1;
     summary.details.push(`${orderSn}: sent`);
     return;
@@ -471,11 +600,45 @@ async function releaseLatch(
   summary.details.push(detail);
 }
 
-/** Record why, without touching the latch. */
+/**
+ * A failure BEFORE the claim (order detail unreadable, status not yet
+ * shippable, no buyer_user_id): record why AND count it as an attempt, so the
+ * candidate query's `.lt("follow_up_attempts", MAX_FOLLOW_UP_ATTEMPTS)`
+ * retires a row that keeps failing here, as it did when the claim (which
+ * increments the counter) ran first.
+ *
+ * Conditional on the latch still being open (review 2026-12-08): a
+ * concurrent run may have claimed the row since we read it, and an
+ * unconditional write would replace its FOLLOW_UP_CLAIM_MARKER — the one
+ * piece of evidence that a killed run left the row looking sent.
+ * Exported for tests. Never throws.
+ */
+export async function recordPreClaimFailure(
+  supabase: AdminClient,
+  row: Pick<PendingRow, "id" | "follow_up_attempts">,
+  detail: string,
+): Promise<void> {
+  const { error } = await supabase
+    .from("orders")
+    .update({
+      follow_up_error: detail,
+      follow_up_attempts: (row.follow_up_attempts ?? 0) + 1,
+    })
+    .eq("id", row.id)
+    .is("follow_up_sent_at", null);
+
+  if (error) {
+    console.error(
+      `[follow-up] could not record a pre-claim failure for order row ${row.id}: ${error.message}`,
+    );
+  }
+}
+
+/** Record why, without touching the latch. Only for a row THIS run has claimed. */
 async function recordError(
   supabase: AdminClient,
   orderRowId: string,
-  detail: string,
+  detail: string | null,
 ): Promise<void> {
   const { error } = await supabase
     .from("orders")

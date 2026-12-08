@@ -7,7 +7,7 @@ name: Shopee chat sweep
 # ── WHY THIS LIVES HERE AND NOT IN vercel.json ──────────────────────────────
 # The Vercel team plan is `hobby`, which caps cron at ONCE PER DAY. Against a
 # ~12h reply window that is useless. GitHub Actions is free on this repo and
-# gives minute-level scheduling.
+# ACCEPTS a 15-minute cron, but does not honour it (see below).
 #
 # ── THIS WORKFLOW IS THE KILL SWITCH ────────────────────────────────────────
 # Disable it (Actions tab -> Shopee chat sweep -> ... -> Disable workflow) and
@@ -23,8 +23,13 @@ name: Shopee chat sweep
 # only together with dryRun — see resolveAiMode() in lib/chat-sweep.ts.
 #
 # ── TWO GITHUB BEHAVIOURS TO KNOW ───────────────────────────────────────────
-# 1. Scheduled runs are best-effort. Under load GitHub delays them, sometimes
-#    by 10-20 minutes. Harmless here — the reply window is hours, not minutes.
+# 1. Scheduled runs are best-effort, not a timetable. The cron below asks for
+#    every 15 minutes, but on this repo scheduled runs have been observed
+#    anywhere from about 5 to 26 hours apart. That is longer than the ~12h
+#    reply window, so this sweep alone cannot guarantee a reply in time. Do
+#    not promise buyer response times from the cron line; check the Actions
+#    run history for when it really fired, and use workflow_dispatch to sweep
+#    on demand.
 # 2. GitHub disables scheduled workflows after 60 days with no repo activity.
 #    This repo is pushed regularly, but if the sweep ever goes quiet for weeks,
 #    check that first.
@@ -34,7 +39,8 @@ name: Shopee chat sweep
 
 on:
   schedule:
-    # Every 15 minutes. Cheap, and far inside the ~12h window.
+    # Requests every 15 minutes. GitHub actually fires it far less often
+    # (observed gaps of about 5-26h; see note 1 above).
     - cron: "*/15 * * * *"
   # Lets Chaison run it on demand, including a no-send dry run.
   workflow_dispatch:

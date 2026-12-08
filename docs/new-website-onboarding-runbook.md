@@ -118,7 +118,7 @@ node scripts/setup-supplier-test-order.mjs --username <account> --order-id <slug
 node scripts/setup-supplier-test-order.mjs --username <account> --order-id <slug>123
 ```
 
-Then hit the live lookup with that order id and username. Expect "log in to Steam first" —
+Then hit the live lookup with that order id (the lookup takes the order id only since 2026-09-06; the username is returned, not asked for). Do not write the order id or username into any tracked file — this repo is public and an order id alone is a working credential. Expect "log in to Steam first" —
 which is a **pass**: it proves the whole chain resolved and reached the site, and it costs
 nothing.
 

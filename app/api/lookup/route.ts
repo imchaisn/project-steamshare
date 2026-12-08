@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createAdminClient } from "@/utils/supabase/admin";
 import { verifyShopeeOrder, type VerifiedOrderGame } from "@/lib/shopee";
 import { decrypt } from "@/lib/encryption";
-import { lookupCode, resolveDisplayCredentials } from "@/lib/code-source";
+import { lookupCode, resolveDisplayCredentials, resolveSupplierTarget } from "@/lib/code-source";
 import { logSupplierFetch } from "@/lib/code-source/log";
 import { failureResponseFor } from "@/lib/code-source/outcome";
 import {
@@ -10,8 +10,11 @@ import {
   getClientIp,
   isRateLimitExempt,
   recordLookupAttempt,
+  reserveLookupAttempt,
   type LookupOutcome,
 } from "@/lib/rate-limit";
+import { parseLookupBody, type LookupPhase } from "@/lib/lookup-input";
+import { claimForcedRefresh } from "@/lib/refresh-claim";
 
 /**
  * A lookup that goes to one of our other websites takes ~5.5 s there (measured
@@ -52,7 +55,7 @@ const NOT_FOUND = "Order not found or not verified";
  * "code" (or the field omitted entirely) keeps the original all-in-one
  * behaviour, so any existing caller that never sends `phase` is unaffected.
  */
-type Phase = "credentials" | "code";
+type Phase = LookupPhase;
 
 /** The steam_accounts columns this route needs, per game. */
 interface ResolvedGameAccount {
@@ -151,29 +154,35 @@ export async function POST(request: Request) {
   // Parse the body BEFORE the limiter, so the order id can be used as the
   // primary rate-limit key. A malformed body simply yields no order key and
   // is limited on IP alone.
-  let body: {
-    orderId?: string;
-    refresh?: boolean;
-    phase?: Phase;
-    username?: string;
-    gameId?: string;
-  } = {};
+  //
+  // Every field must be a string when present (lib/lookup-input.ts): an
+  // array or number orderId used to skip the per-order bucket while still
+  // resolving the order. An invalid body is limited on IP, then answered 400
+  // and recorded as a failure.
+  let rawBody: unknown = {};
   try {
-    body = (await request.json()) as typeof body;
+    rawBody = await request.json();
   } catch {
-    body = {};
+    rawBody = {};
   }
-  const orderId = body.orderId;
-  const phase: Phase = body.phase === "credentials" ? "credentials" : "code";
+  const parsed = parseLookupBody(rawBody);
+  const body = parsed.ok ? parsed.value : null;
+  const orderId = body?.orderId;
+  const phase: Phase = body?.phase ?? "code";
+
+  // Reserve this attempt's row BEFORE the check, so parallel requests count
+  // each other (lib/rate-limit.ts reserveLookupAttempt). null => fall back
+  // to the old check-then-record path.
+  const reservedId = exempt ? null : await reserveLookupAttempt({ ip, orderId });
 
   /** Record this attempt's outcome, then return the response. */
   const finish = async (outcome: LookupOutcome, response: NextResponse) => {
-    if (!exempt) await recordLookupAttempt({ ip, orderId, outcome });
+    if (!exempt) await recordLookupAttempt({ ip, orderId, outcome, reservedId });
     return response;
   };
 
   if (!exempt) {
-    const rateLimit = await checkRateLimit({ ip, orderId });
+    const rateLimit = await checkRateLimit({ ip, orderId }, { selfReserved: reservedId !== null });
     if (!rateLimit.allowed) {
       const message =
         rateLimit.limitedBy === "order"
@@ -192,6 +201,13 @@ export async function POST(request: Request) {
         ),
       );
     }
+  }
+
+  if (!body) {
+    return finish(
+      "failure",
+      NextResponse.json({ error: parsed.ok ? "invalid request" : parsed.error }, { status: 400 }),
+    );
   }
 
   if (!orderId) {
@@ -310,7 +326,7 @@ export async function POST(request: Request) {
   // page sends that game's `order_games.id` back as `gameId`. Falling back to
   // the first game keeps every pre-multi-game caller working: a request with
   // no gameId behaves exactly as it did when an order could only hold one.
-  const requestedGameId = body.gameId?.trim();
+  const requestedGameId = body.gameId;
   const game = requestedGameId
     ? games.find((g) => g.orderGameId === requestedGameId)
     : games[0];
@@ -347,7 +363,7 @@ export async function POST(request: Request) {
   // verified against anything (see the note above), so this only steers WHICH
   // of this order's own accounts is asked about. An order still cannot reach
   // an account it was not allocated.
-  const pinnedUsername = body.username?.trim();
+  const pinnedUsername = body.username;
   const targetAccount = pinnedUsername
     ? { ...game.account, username: pinnedUsername }
     : game.account;
@@ -361,9 +377,47 @@ export async function POST(request: Request) {
   // It bypasses the cache and therefore always spends a redemption, which is
   // why it is opt-in: an ordinary press should be free when the value has not
   // changed. See lib/code-source/cache.ts.
+  // Forced refresh is rate-limited per SUPPLIER ORDER (whose redemptions it
+  // spends), claimed atomically so parallel refreshes cannot all win
+  // (lib/refresh-claim.ts). Inside REFRESH_COOLDOWN_MS (15 s) of the last
+  // real fetch the refresh is REFUSED with a wait time, not quietly served
+  // from cache: the cache would usually hold the very code the buyer just
+  // said Steam rejected (review 2026-12-08). A code minted from our own
+  // Guard seed costs nothing, so its refresh is never gated.
+  let forceRefresh = false;
+  if (body.refresh) {
+    const target = resolveSupplierTarget(targetAccount, {
+      supplierSite: game.supplierSite,
+      supplierOrderId: game.supplierOrderId,
+    });
+    if (target.useSupplier && target.site && target.supplierOrderId?.trim()) {
+      const decision = await claimForcedRefresh(supabase, {
+        site: target.site,
+        supplierOrderId: target.supplierOrderId.trim(),
+      });
+      if (!decision.honour) {
+        const wait = decision.retryAfterSeconds;
+        return finish(
+          "unavailable",
+          NextResponse.json(
+            {
+              error: `A code was fetched for this account a few seconds ago. Wait ${wait} second${
+                wait === 1 ? "" : "s"
+              }, then press the button again to get the newest code.`,
+              refreshDeferred: true,
+              retryAfterSeconds: wait,
+            },
+            { status: 429, headers: { "Retry-After": String(wait) } },
+          ),
+        );
+      }
+    }
+    forceRefresh = true;
+  }
+
   const lookup = await lookupCode(
     targetAccount,
-    { forceRefresh: body.refresh === true },
+    { forceRefresh },
     {
       supplierSite: game.supplierSite,
       supplierOrderId: game.supplierOrderId,
@@ -399,7 +453,16 @@ export async function POST(request: Request) {
   // Decrypted again here (also decrypted above for phase "credentials")
   // rather than threaded between calls, since the two phases are separate
   // requests — keeping each phase self-contained is worth one extra decrypt.
-  const password = await decrypt(game.account.password_enc);
+  //
+  // finding 2026-12-08: the stored row's password belongs to the STORED
+  // username. When the caller pinned a different username (a pooled
+  // supplier order's live member, or any string a caller sends), pairing it
+  // with this password would echo a username and password that do not
+  // belong together, so the password is left out. The credentials phase is
+  // where a pinned account's own password comes from; app/page.tsx does not
+  // read the code-phase password.
+  const pinnedDiffers = Boolean(pinnedUsername) && pinnedUsername !== game.account.username;
+  const password = pinnedDiffers ? undefined : await decrypt(game.account.password_enc);
 
   await supabase.from("code_access_log").insert({
     order_id: verification.orderId,
@@ -414,6 +477,8 @@ export async function POST(request: Request) {
       gameId: game.orderGameId,
       title: game.gameTitle,
       // The pinned account, so what's echoed back matches the code served.
+      // `password` is omitted (undefined drops out of the JSON) when the pin
+      // differs from the stored account — see above.
       username: targetAccount.username,
       password,
       code: codeResult.code,

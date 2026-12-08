@@ -1,0 +1,85 @@
+/*
+ * Admin tables (2026-12-08 restyle). Scoped to /admin through a CSS module so
+ * nothing here can leak into the buyer pages.
+ *
+ * The wrapper is opaque on purpose: the first column is sticky so the row's
+ * name (username, order id, title) stays in view while a phone scrolls the
+ * rest of a wide table sideways, and a sticky cell needs a solid colour
+ * behind it or the scrolled cells show through.
+ */
+
+.tableWrap {
+  overflow-x: auto;
+  border-radius: 1rem;
+  background: #170d26;
+  border: 1px solid rgb(199 184 236 / 0.1);
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
+.table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  white-space: nowrap;
+  padding: 0.75rem 1rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #c7b8ec;
+  background: #170d26;
+  border-bottom: 1px solid rgb(199 184 236 / 0.14);
+}
+
+.table td {
+  padding: 0.625rem 1rem;
+  vertical-align: middle;
+  background: #170d26;
+  border-bottom: 1px solid rgb(199 184 236 / 0.07);
+  transition: background-color 0.15s ease;
+}
+
+.table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.table tbody tr:hover td {
+  background: #1e1232;
+}
+
+.table th:first-child,
+.table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  box-shadow: inset -1px 0 0 rgb(199 184 236 / 0.08);
+}
+
+.table th:first-child {
+  z-index: 2;
+}
+
+/* From a laptop up every table fits, so the divider on the pinned column is
+   noise. */
+@media (min-width: 1024px) {
+  .table th:first-child,
+  .table td:first-child {
+    box-shadow: none;
+  }
+}
+
+.empty {
+  padding: 1.75rem 1rem !important;
+  text-align: left;
+  color: #c7b8ec;
+}

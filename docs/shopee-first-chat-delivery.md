@@ -80,9 +80,9 @@ out. Reuse the proven helper in `scripts/shopee-listings.mjs`.
 - **Not yet proven end to end.** The card format is confirmed and the recovery logic is
   unit-tested, but no real new-buyer order has run through the deployed path. Check
   `order_games` after the next one: `delivered_at` set, no first-chat error.
-- **`lib/follow-up.ts:212` filters on `orders.delivered_at`, which nothing sets any
-  more** — post-0014 only `order_games.delivered_at` is written. The nightly sweep will
-  find **zero** orders the day `SHOPEE_FOLLOW_UP=true`. Inert today; deliberately not
-  fixed here because another session was editing that code.
+- ~~**`lib/follow-up.ts:212` filters on `orders.delivered_at`, which nothing sets any
+  more**~~ — **fixed and live 2026-12-05** (`70c3edb`): the follow-up and the chat sweep now
+  read delivery from `order_games` through `lib/order-delivery.ts`. (While it was broken the
+  follow-up could find no delivered order after 2026-09-07, so it could not have reached any buyer until the fix.)
 - **No retry job.** Once Shopee's push retries stop (~3h), a failed delivery is never
   retried. Reconciliation is the only net, and it is manual.

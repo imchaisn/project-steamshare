@@ -45,3 +45,13 @@ test("an order with no game lines is unknown, not delivered", () => {
   assert.equal(r.deliveredAt, null);
   assert.equal(r.deliveryFailed, false);
 });
+
+test("a placeholder line for an unserved item keeps the order undelivered", () => {
+  // fulfillOrder writes one (account_game_id null, never delivered) per item
+  // it could not serve, since 2026-12-08.
+  const r = orderDeliveryFromLines([
+    { delivered_at: "2026-12-02T15:48:10Z", delivery_error: null },
+    { delivered_at: null, delivery_error: null },
+  ]);
+  assert.equal(r.deliveredAt, null);
+});

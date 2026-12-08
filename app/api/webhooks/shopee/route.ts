@@ -6,6 +6,8 @@ import {
   getOrderDetail,
   type ShopeeOrderDetail,
 } from "@/lib/shopee-api";
+import { shouldRevokeAccess } from "@/lib/shopee-order-status";
+import { buildPushLogRow } from "@/lib/shopee-push-log";
 import {
   AUTOMATED_ORDER_SOURCE,
   buildDeliveryMessage,
@@ -114,6 +116,11 @@ async function hmacSha256Hex(key: string, message: string): Promise<string> {
  *     no_mapping cannot, and NOT shipping would risk Shopee auto-cancelling
  *     an order whose buyer already holds working credentials for the games
  *     that DID land. Logged as ACTION REQUIRED with the exact gap.
+ *   - Disputed (IN_CANCEL / TO_RETURN)        -> ACK, deliver NOTHING. Paid,
+ *     but the buyer has asked for a cancellation or a return; credentials
+ *     handed over now survive the refund. Logged as ACTION REQUIRED.
+ *   - CANCELLED additionally sets verified=false on an existing automated
+ *     row (revokeCancelledOrder), so a refunded buyer loses lookup access.
  *   - Order not paid (UNPAID / PENDING / CANCELLED) -> ACK. Normal, not an
  *     error. Shopee sends a fresh push when the status changes; an unpaid
  *     order is not something to retry into.
@@ -407,8 +414,12 @@ async function deliverGameOnce(
       .join(" and ");
     const detail =
       `Cannot build the delivery message for ordersn=${orderSn} game ${orderGameId}: ${missing} ` +
-      `could not be resolved from the allocated account_games row. Fix the account/game data, ` +
-      `then resend.`;
+      `could not be resolved. Either this is a PLACEHOLDER line (an item the buyer paid for ` +
+      `that was unmapped or had no active account) or the allocated account/game data is ` +
+      `broken. Fix it, then deliver to the buyer BY HAND now (the next Shopee push only ` +
+      `comes on a status change, days away or never), and in the SAME edit set ` +
+      `account_game_id AND delivered_at=now() and clear delivery_error on this line: a ` +
+      `filled line with delivered_at still null is auto-delivered again on the next push.`;
     console.error(`[shopee-webhook] ACTION REQUIRED — ${detail}`);
     await recordDeliveryError(supabase, orderGameId, detail, latchTable);
     return false;
@@ -773,6 +784,47 @@ async function recordShipError(
   }
 }
 
+/**
+ * A CANCELLED order (the buyer has been refunded) must stop working at
+ * /api/lookup. verifyShopeeOrder() gates on orders.verified, and before this
+ * nothing ever set it back to false, so a refunded buyer could keep minting
+ * Guard codes forever.
+ *
+ * Automated rows only: a hand-made order belongs to the admin, who may have
+ * reasons this pipeline cannot see. Never throws, and never changes the ACK —
+ * a failed revoke is logged as ACTION REQUIRED for a human to finish.
+ */
+async function revokeCancelledOrder(supabase: AdminClient, orderSn: string): Promise<void> {
+  try {
+    const { data, error } = await supabase
+      .from("orders")
+      .update({ verified: false })
+      .eq("shopee_order_id", orderSn)
+      .eq("source", AUTOMATED_ORDER_SOURCE)
+      .eq("verified", true)
+      .select("id");
+    if (error) {
+      console.error(
+        `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is CANCELLED but its orders row ` +
+          `could not be un-verified: ${error.message}. Set verified=false by hand so the ` +
+          `refunded buyer loses access.`,
+      );
+      return;
+    }
+    if (data && data.length > 0) {
+      console.warn(
+        `[shopee-webhook] ordersn=${orderSn} is CANCELLED — orders row un-verified; ` +
+          `/api/lookup no longer serves it.`,
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[shopee-webhook] ACTION REQUIRED — revoking cancelled ordersn=${orderSn} threw: ` +
+        `${err instanceof Error ? err.message : String(err)}. Set verified=false by hand.`,
+    );
+  }
+}
+
 /* ------------------------------------------------------------------------ */
 /* The pipeline                                                              */
 /* ------------------------------------------------------------------------ */
@@ -838,6 +890,21 @@ async function runFulfillment(
           `value against the Shopee docs and add it to the enum in lib/shopee-api.ts.`,
       );
       return { ack: false, note: "unknown_payment_state" };
+    }
+    if (state === "disputed") {
+      // IN_CANCEL / TO_RETURN: paid, but the buyer has asked for the money
+      // back. NEVER allocate an account or send a password here — a refund
+      // does not take working credentials back. ACK: a retry cannot change
+      // the buyer's request, and Shopee pushes again when the status moves.
+      console.error(
+        `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is ${detail.orderStatus} ` +
+          `(cancellation or return requested). Nothing allocated, nothing sent, not shipped. ` +
+          `Decide in Seller Centre; if the request is rejected the next push delivers as normal.`,
+      );
+      return { ack: true, note: "disputed" };
+    }
+    if (shouldRevokeAccess(state)) {
+      await revokeCancelledOrder(supabase, orderSn);
     }
     // UNPAID / PENDING / CANCELLED. Entirely normal — log it and ACK. Shopee
     // pushes again when the status changes; an unpaid order is not an error
@@ -918,9 +985,15 @@ async function runFulfillment(
     }
     console.error(
       `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} is PARTIALLY fulfilled: ` +
-        `${fulfilled.games.length} of ${fulfilled.games.length + fulfilled.unmatchedItems.length + fulfilled.unallocatedGameIds.length} ` +
+        `${fulfilled.games.filter((g) => g.accountGameId !== null).length} of ${fulfilled.games.length} ` +
         `line(s) served. ${gaps.join(" | ")}. The buyer HAS paid for the rest — ` +
-        `fix the gap, then add the missing game line(s) and message them. ` +
+        `fix the gap and message the buyer the missing game BY HAND now (or refund it), then ` +
+        `on each placeholder order_games line set account_game_id AND delivered_at=now() and ` +
+        `clear delivery_error in the same edit (a filled line with delivered_at null is ` +
+        `auto-delivered AGAIN on the next push, so the buyer would get it twice). Do NOT ` +
+        `wait for a push: this order is being shipped now, its SHIPPED push arrives within ` +
+        `seconds, and the next one only comes when the buyer confirms receipt or Shopee ` +
+        `auto-completes days later (none at all once COMPLETED). ` +
         `Delivering and shipping what we can; returning 200.`,
     );
   }
@@ -940,7 +1013,8 @@ async function runFulfillment(
     console.error(
       `[shopee-webhook] ACTION REQUIRED — ordersn=${orderSn} has an orders row but NO game ` +
         `lines, so the buyer's lookup will answer "order not found". Check that migration ` +
-        `0014 (order_games) is applied and add the game line(s) by hand.`,
+        `0014 (order_games) is applied. If you serve the buyer by hand, add the game line(s) ` +
+        `with delivered_at=now() set, or the next push auto-delivers them a second time.`,
     );
   }
 
@@ -1065,31 +1139,33 @@ export async function POST(request: Request) {
   const signatureValid = Boolean(pushPartnerKey) && authHeader === expectedSig;
 
   let payload: {
-    data?: { ordersn?: string; status?: string };
-    shop_id?: number;
-    code?: number;
+    data?: { ordersn?: unknown; status?: unknown } | null;
+    shop_id?: unknown;
+    code?: unknown;
   } = {};
   try {
-    payload = JSON.parse(rawBody);
+    const parsed: unknown = JSON.parse(rawBody);
+    // finding 2026-12-08: only a plain object is a payload. A body of `null`,
+    // a number or an array used to reach the ordersn read and throw, turning
+    // an unsigned request into an unhandled 500.
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as typeof payload;
+    }
   } catch {
     // Log the unparseable body as-is below; don't throw before we've logged it.
   }
+  // The trimmed ordersn, or undefined when it is missing or not a string (a
+  // numeric ordersn used to throw on `.trim`). Read once, used everywhere.
+  const data = payload.data && typeof payload.data === "object" ? payload.data : undefined;
+  const pushedOrderSn = typeof data?.ordersn === "string" ? data.ordersn.trim() : undefined;
 
   const supabase = createAdminClient();
-  const { error: logError } = await supabase.from("shopee_push_log").insert({
-    push_code: payload.code ?? null,
-    shop_id: payload.shop_id ?? null,
-    ordersn: payload.data?.ordersn ?? null,
-    order_status: payload.data?.status ?? null,
-    signature_valid: signatureValid,
-    raw_payload: (() => {
-      try {
-        return JSON.parse(rawBody);
-      } catch {
-        return { unparsed: rawBody };
-      }
-    })(),
-  });
+  // Signed pushes are stored whole; unsigned or oversized requests store only
+  // their size and a short prefix, so this public endpoint cannot be used to
+  // fill the database. See lib/shopee-push-log.ts.
+  const { error: logError } = await supabase
+    .from("shopee_push_log")
+    .insert(buildPushLogRow(rawBody, signatureValid));
 
   if (logError) {
     // Not fatal to this request, but it IS a hole in the reconciliation
@@ -1097,7 +1173,7 @@ export async function POST(request: Request) {
     // rather than swallowed the way it was before.
     console.error(
       `[shopee-webhook] failed to write shopee_push_log for ordersn=` +
-        `${payload.data?.ordersn ?? "unknown"}: ${logError.message}`,
+        `${pushedOrderSn || "unknown"}: ${logError.message}`,
     );
   }
 
@@ -1142,7 +1218,7 @@ export async function POST(request: Request) {
      *     lookups on 2026-09-03 — the order would be dropped with nothing
      *     anywhere reporting a problem.
      */
-    const orderSnOnUnverified = payload.data?.ordersn?.trim();
+    const orderSnOnUnverified = pushedOrderSn;
 
     if (!orderSnOnUnverified) {
       console.info(
@@ -1165,14 +1241,14 @@ export async function POST(request: Request) {
 
   if (!autoFulfillEnabled()) {
     console.info(
-      `[shopee-webhook] push for ordersn=${payload.data?.ordersn ?? "none"} logged; ` +
+      `[shopee-webhook] push for ordersn=${pushedOrderSn || "none"} logged; ` +
         `auto-fulfilment is DISABLED (set SHOPEE_AUTO_FULFILL=true only after migrations ` +
         `0005 and 0008 are applied).`,
     );
     return new NextResponse(null, { status: 200 });
   }
 
-  const orderSn = payload.data?.ordersn?.trim();
+  const orderSn = pushedOrderSn;
   if (!orderSn) {
     // Not every push is about an order (`code` distinguishes push types; the
     // 0006 migration records 3 = Order Status Update). We gate on the

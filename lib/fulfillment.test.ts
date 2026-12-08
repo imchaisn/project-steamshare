@@ -10,11 +10,10 @@ import {
   type AllocationCandidate,
 } from "./fulfillment.ts";
 
-// Only buildDeliveryMessage is covered here. fulfillOrder() talks to Supabase
-// on every path, and this repo has no test double for createAdminClient() and
-// no mocking dependency — adding one is a bigger decision than this task, so
-// it is flagged rather than faked. The delivery message is the part that is
-// pure, is buyer-visible, and is the one place a credential could leak.
+// The pure, buyer-visible half is covered here. fulfillOrder() itself is
+// covered in lib/fulfillment-db.test.ts against the small in-memory stand-in
+// in lib/testing/fake-supabase.ts (added 2026-12-08). The delivery message is
+// the part that is buyer-visible and the one place a credential could leak.
 
 const SAMPLE = {
   gameTitle: "Elden Ring",
@@ -421,9 +420,13 @@ test("nudge: asks for the 5-star rating in both languages", () => {
   // button and the stars go out together, immediately, in ONE message.
   // ⚠️ This is the assertion that inverted. It previously pinned the OPPOSITE
   // — that no star word appeared here, because the stars lived on the 24h
-  // follow-up. If a future session finds buildFollowUpMessage() and this both
-  // asking for stars, that is not a bug to fix by deleting one ask: it means
-  // SHOPEE_FOLLOW_UP was left `true` in Vercel. See the docblock.
+  // follow-up. Since 2026-12-05 the follow-up is DELIBERATELY on again
+  // (SHOPEE_FOLLOW_UP=true is intended; see the docblock above
+  // buildReceiptNudgeMessage and app/api/cron/follow-up/route.ts): it goes 72h
+  // after delivery, only to buyers who have not reviewed, and asks for "a
+  // rating" with NO star count (lib/follow-up.test.ts pins that). So the
+  // stars live here only. Do not "fix" the two asks by turning the follow-up
+  // off.
   assert.match(nudge(), /5-star\s+rating/);
   assert.match(nudge(), /beri rating/);
   assert.match(nudge(), /⭐⭐⭐⭐⭐/);
