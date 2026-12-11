@@ -248,6 +248,96 @@ takes the Guard `shared_secret` from the SDA `.maFile`. It is idempotent — saf
 > `ssp123-legacy` to resolve it). The table's unique constraint is on
 > `(shopee_order_id, shopee_buyer_id)`, which does **not** prevent this. See the known-gaps section.
 
+## Gift cards (UnpackCard)
+
+Added 2026-12-11. The shop also sells **UnpackCard gift codes** (10 / 25 / 50 / 100 / 250 / 500 /
+1000 / 2000 coins). A buyer pays on Shopee; within seconds the webhook asks UnpackCard for one
+one-use code per card and sends **one chat message** holding every code, each with a one-tap
+`https://www.unpackcard.com/redeem#code=<CODE>&coins=<N>` link (the part after `#` never reaches a
+server). Then the same "press Order Received" nudge (worded for coins, no reward of any kind), then
+`ship_order`. Nothing is posted and nothing is checked by hand. Code: `lib/giftcard-orders.ts`
+(decisions), `lib/unpackcard-giftcards.ts` (UnpackCard client + the two messages),
+`app/api/webhooks/shopee/route.ts` (the split and the kill switch). Migration:
+`0017_unpackcard_giftcards.sql`.
+
+**No plain code is ever stored here.** UnpackCard *derives* each code from (seller, order, line,
+unit), so asking again returns the same code. The admin view shows only the last 4 characters and
+the status, read live from UnpackCard.
+
+### How a paid order is handled
+
+1. After the paid check, the order's items are split with `giftcard_listings`. Gift-card items go
+   to the gift path; **only the rest** reaches the game path, so a gift card can never be filed as
+   `no_mapping`. A mixed order (gift card + game) is both: the gift codes in their own message, the
+   games as usual. The game path ships and nudges a mixed order.
+2. The order and its lines are recorded (idempotent), then UnpackCard is asked for each line's
+   codes (`line` = `<item_id>:<model_id>`, `quantity` = the Shopee quantity, default 1).
+3. **One** message with every code, behind the `giftcard_orders.delivered_at` latch (CLAIM -> SEND
+   -> KEEP-OR-RELEASE, same as the game path: kept on success *and* on an ambiguous failure,
+   released only on a proven one).
+4. If the message just went out and the order has no game items: the nudge (once), then
+   `ship_order` once behind `giftcard_orders.shipped_at` (only with `SHOPEE_AUTO_SHIP=true`).
+
+### Go-live (in this order; nothing sells until the last step)
+
+1. Apply `supabase/migrations/0017_unpackcard_giftcards.sql` (dashboard SQL editor, or
+   `DB_PASSWORD=... node scripts/run-migrations.mjs 0017`).
+2. Get the seller key from UnpackCard (one secret per seller). Set in Vercel production:
+   `UNPACKCARD_GIFT_SELLER_KEY=<key>`. `UNPACKCARD_API_URL` is optional; the default is
+   `https://www.unpackcard.com` (**the www host**: the apex redirects, and a POST does not survive that).
+3. Create the Shopee listings, one per coin face (or one listing with a variation per face). Write
+   `giftcard-listings.json` **outside the repo** (it is public), shape in the header of
+   `scripts/seed-giftcard-listings.mjs`, then
+   `DB_PASSWORD=... GIFTCARD_LISTINGS_FILE=... node scripts/seed-giftcard-listings.mjs --dry-run`,
+   then again without `--dry-run`. An item with no row here is treated as a *game*.
+4. Set `SHOPEE_GIFTCARDS=true` in Vercel production **and redeploy** (see the trap below).
+5. Buy your own cheapest card from the live shop, and watch it end to end: the chat message, the
+   link opening UnpackCard with the code filled in, the coins landing, the order shipped, and
+   `/admin` -> **Gift cards** showing the code as `redeemed` by you.
+
+### Kill switch — `SHOPEE_GIFTCARDS` (default **off**)
+
+Off means the webhook behaves exactly as before gift cards existed. **Vercel bakes env vars into a
+deployment**: changing the variable alone does nothing to the deployment serving traffic. To turn
+it off: set `SHOPEE_GIFTCARDS=false`, then `vercel redeploy <current production url> --scope
+imchaison-s-projects`. While it is off, a paid gift-card order is **not** delivered (it falls into
+the game path as `no_mapping`) — handle any that arrive by hand, or turn it back on.
+
+### `/admin` -> Gift cards
+
+Newest first: the order, its cards (`quantity × coins`), whether the message went out (and why not),
+shipped, and **per-code status from UnpackCard** (last 4, `unused` / `redeemed` / `void`, who
+redeemed it and when). Two buttons, both with a confirm:
+
+- **Resend** — only while the message has not gone out (`delivered_at` is empty). Re-issuing returns
+  the **same** codes, never a new set. Also needs `SHOPEE_GIFTCARDS=true`.
+- **Void unused codes** — do this **before refunding**. It lists any code already redeemed and by
+  whom: that is the evidence for refusing a refund on it, and what to send Shopee in a dispute.
+
+### Refunds and cancellations
+
+| Situation | What to do |
+|---|---|
+| Shopee reports the order **CANCELLED** | Automatic: the unused codes are voided once (`voided_at`). Check `/admin`: if any code shows `redeemed`, do **not** refund that part. |
+| Buyer asks for a refund / return | Press **Void unused codes** first, *then* answer Shopee. Only refund the cards listed as voided; refuse the ones listed as already redeemed and keep the evidence. |
+| `IN_CANCEL` (cancellation *requested* on a paid order) | Nothing automatic (Shopee still calls it paid). Press **Void unused codes** if you accept the cancellation. |
+
+### When something goes wrong
+
+| Symptom | Meaning / action |
+|---|---|
+| Row shows **NOT sent** with an error | The chat send provably failed (the latch was released), or UnpackCard could not issue. The webhook already answered 5xx so Shopee retries at 5 min, 30 min, 3 h. If it is still red after that, fix the cause and press **Resend**. |
+| Log line `ACTION REQUIRED ... refused to issue` | **401** = wrong or deactivated seller key. **409** = this order line was issued before with a different coins or quantity (a mapping was edited after a sale). **400** = a bug in our request. Retries cannot fix any of them: fix, then **Resend**. |
+| Log line `delivery AMBIGUOUS` | The send may or may not have landed (timeout / 5xx). The latch is **kept** so nothing auto-resends. Open the Shopee chat thread. If the buyer got it, do nothing. If not: in the SQL editor `update giftcard_orders set delivered_at = null where order_sn = '<ORDER_SN>'`, then press **Resend**. |
+| `Resend` is greyed out | `delivered_at` is set (sent, or an ambiguous send) or the codes were voided. See the two rows above. |
+| `user_is_forbidden` on a Resend | Shopee only lets a shop message a buyer within 30 days of the order (or 7 days of them writing first). Past that there is no chat route to the buyer; contact them through Shopee support. (Note: the error text mentions gameshare.space; that advice does not apply to gift cards.) |
+| `giftcard_listings` could not be read | Migration 0017 is not applied. The webhook answers 5xx and processes **nothing** (it cannot tell a gift card from a game) until it is. |
+| Buyer says the code "isn't valid" | `/admin` -> Gift cards: is it `redeemed` (by someone else, e.g. a screenshot was shared) or `void`? UnpackCard gives the same answer for a wrong, used or voided code on purpose. |
+
+Orders with a gift card have **no** `orders` row, so they do not appear in the Orders tab, the
+lookup page, or the 72 h follow-up. The chat sweep does not know about them either, so a buyer who
+writes in about a gift card gets no order context: look the order up in **Gift cards**.
+
 ## When something goes wrong
 
 | Symptom | Check |

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Logo } from "@/components/Logo";
+import { GiftcardsSection } from "@/components/GiftcardsSection";
 
 interface Account {
   id: string;
@@ -869,6 +870,8 @@ export default function AdminDashboard() {
           </button>
         </form>
       </section>
+
+      <GiftcardsSection />
 
       <section className="space-y-3">
         <h2 className="text-lg font-medium">Code Access Log</h2>

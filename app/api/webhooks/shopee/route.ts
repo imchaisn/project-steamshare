@@ -16,6 +16,12 @@ import {
 } from "@/lib/fulfillment";
 import { sendBuyerMessage } from "@/lib/shopee-chat";
 import { shipOrder } from "@/lib/shopee-logistics";
+import { createGiftcardDeps } from "@/lib/giftcard-deps";
+import {
+  giftcardsEnabled,
+  handleGiftcardItems,
+  voidGiftcardOrderOnce,
+} from "@/lib/giftcard-orders";
 // PRE-0014 FALLBACK — remove with lib/order-games-compat.ts once 0014 is applied.
 import { isMissingOrderGames, warnLegacyMode } from "@/lib/order-games-compat";
 
@@ -43,6 +49,11 @@ import { isMissingOrderGames, warnLegacyMode } from "@/lib/order-games-compat";
  *      sits in READY_TO_SHIP forever and risks Shopee auto-cancelling it for
  *      non-shipment, refunding a buyer who already has working credentials;
  *      see lib/shopee-logistics.ts for the sourced reasoning).
+ *      With SHOPEE_GIFTCARDS=true (default off) a paid order's UnpackCard
+ *      gift-card items are split off first and issued + delivered by
+ *      lib/giftcard-orders.ts; only the rest reaches fulfillOrder(). A
+ *      CANCELLED push for an order with a giftcard_orders row voids its
+ *      unused codes once. See the kill-switch comment below.
  *   6. 2xx with an EMPTY body on success, or Shopee retries (spec §2.6).
  *
  * The order-status enum this route once refused to guess is no longer
@@ -244,6 +255,26 @@ function autoShipEnabled(): boolean {
 function receiptNudgeEnabled(): boolean {
   return process.env.SHOPEE_RECEIPT_NUDGE !== "false";
 }
+
+/**
+ * Fourth kill switch, and it defaults OFF: UnpackCard gift codes sold through
+ * this shop. `SHOPEE_GIFTCARDS` must be exactly "true" (giftcardsEnabled() in
+ * lib/giftcard-orders.ts, which also holds the long explanation).
+ *
+ * Off means this route behaves exactly as it did before gift cards existed:
+ * nothing reads giftcard_listings, every line item goes to fulfillOrder(), and
+ * a gift-card listing would be filed as no_mapping. On means every PAID order
+ * first has its gift-card items split off, issued and delivered by
+ * lib/giftcard-orders.ts, and ONLY the remaining items go to fulfillOrder() —
+ * so a gift card can never trigger no_mapping. The ACK rule for that path is
+ * written in lib/giftcard-orders.ts: it differs from the game path on one
+ * point (a proven chat failure NACKs) because a gift code has no second route
+ * to the buyer.
+ *
+ * Needs migration 0017, a seeded giftcard_listings and
+ * UNPACKCARD_GIFT_SELLER_KEY before it is turned on. Same Vercel-bakes-env-vars
+ * trap as the others: flipping it needs a redeploy.
+ */
 
 /* ------------------------------------------------------------------------ */
 /* Delivery — the exactly-once-per-order chat message                        */
@@ -839,6 +870,23 @@ async function runFulfillment(
       );
       return { ack: false, note: "unknown_payment_state" };
     }
+    // A cancelled gift-card order must have its unused codes voided BEFORE
+    // anyone refunds it, or a code the buyer already holds is free coins.
+    // Does nothing when no giftcard_orders row exists (every game order), and
+    // never changes the ACK below: it is logged, latched (voided_at) and
+    // repeatable from /admin. Behind the same kill switch as the rest.
+    if (state === "cancelled" && giftcardsEnabled()) {
+      try {
+        const voided = await voidGiftcardOrderOnce(createGiftcardDeps(supabase), { orderSn });
+        console.info(`[shopee-webhook] ordersn=${orderSn} cancelled; gift-card void: ${voided.note}`);
+      } catch (err) {
+        console.error(
+          `[shopee-webhook] gift-card void threw for cancelled ordersn=${orderSn}: ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     // UNPAID / PENDING / CANCELLED. Entirely normal — log it and ACK. Shopee
     // pushes again when the status changes; an unpaid order is not an error
     // and must not be turned into one.
@@ -849,13 +897,68 @@ async function runFulfillment(
     return { ack: true, note: `not_paid_${state}` };
   }
 
+  // ── UnpackCard gift cards (SHOPEE_GIFTCARDS, default OFF) ────────────────
+  // Split the gift-card items off FIRST. They are issued and delivered by
+  // lib/giftcard-orders.ts; only what is left goes to the game path below, so
+  // a gift card can never be filed as no_mapping. See that module for the ACK
+  // rule. Its failures never touch the game path's own decisions: a gift-card
+  // NACK is combined with the game outcome at the end instead of returning
+  // early, so the game items of a mixed order are still recorded this push.
+  let gameItems = detail.items;
+  let giftcardOutcome: { ack: boolean; note: string } | null = null;
+  if (giftcardsEnabled()) {
+    const handled = await handleGiftcardItems(createGiftcardDeps(supabase), {
+      orderSn,
+      shopId,
+      buyerUserId: detail.buyerUserId,
+      items: detail.items,
+      autoShip: autoShipEnabled(),
+      nudge: receiptNudgeEnabled(),
+    });
+    if (handled.abort) {
+      // Could not tell gift cards from games, nothing recorded: NACK, retry.
+      return handled.outcome ?? { ack: false, note: "giftcard_split_failed" };
+    }
+    if (handled.hadGiftItems) {
+      gameItems = handled.rest;
+      giftcardOutcome = handled.outcome;
+      if (gameItems.length === 0) {
+        // Nothing but gift cards: fulfillOrder() has nothing to do and must
+        // not be asked (it would answer no_mapping for an empty order).
+        return giftcardOutcome ?? { ack: true, note: "giftcard" };
+      }
+    }
+  }
+
+  const gameOutcome = await fulfillGameItems(supabase, detail, gameItems, orderSn, shopId);
+  if (giftcardOutcome && !giftcardOutcome.ack) {
+    // The gift-card half wants a retry (nothing delivered, and a retry can
+    // help). Everything the game half did is idempotent, so NACK the push.
+    return giftcardOutcome;
+  }
+  return gameOutcome;
+}
+
+/**
+ * The game half of a paid order: record it, message the buyer once per game,
+ * nudge, and mark it Shipped. This is everything runFulfillment() did after
+ * the paid check before gift cards existed, unchanged, now taking the items it
+ * should serve (all of them, or what is left once gift cards are split off).
+ */
+async function fulfillGameItems(
+  supabase: AdminClient,
+  detail: ShopeeOrderDetail,
+  items: ShopeeOrderDetail["items"],
+  orderSn: string,
+  shopId?: number,
+): Promise<PushOutcome> {
   // ── Record the order (idempotent) ────────────────────────────────────────
   let fulfilled;
   try {
     fulfilled = await fulfillOrder({
       orderSn,
       buyerUsername: detail.buyerUsername,
-      items: detail.items,
+      items,
     });
   } catch (err) {
     console.error(
@@ -866,7 +969,7 @@ async function runFulfillment(
   }
 
   if (fulfilled.status === "no_mapping") {
-    const bought = detail.items
+    const bought = items
       .map((i) => `item_id=${i.itemId} model_id=${i.modelId}`)
       .join("; ");
     console.error(
