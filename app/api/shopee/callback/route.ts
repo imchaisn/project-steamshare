@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { exchangeCodeForToken, saveShopToken } from "@/lib/shopee-auth";
+import { parseAuthRedirect } from "@/lib/shopee-shops";
 
 /**
  * OAuth-style redirect target Shopee sends the browser to after a seller
@@ -13,25 +14,37 @@ import { exchangeCodeForToken, saveShopToken } from "@/lib/shopee-auth";
  */
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
-  const code = searchParams.get("code");
-  const shopIdRaw = searchParams.get("shop_id");
+  const redirect = parseAuthRedirect(searchParams);
 
-  if (!code || !shopIdRaw) {
+  if (redirect.kind === "error") {
     return htmlResponse(
       "Authorization failed",
-      `Missing ${!code ? "code" : "shop_id"} in the redirect. Shopee's own error, if any, would normally appear as extra query params — check the URL this page was reached at.`,
+      `${redirect.message} Shopee's own error, if any, would normally appear as extra query params — check the URL this page was reached at.`,
       400,
     );
   }
 
-  const shopId = Number(shopIdRaw);
-
   try {
-    const { accessToken, refreshToken, expireIn } = await exchangeCodeForToken(code, shopId);
-    await saveShopToken(shopId, accessToken, refreshToken, expireIn);
+    // Shop-account login names one shop. Main-account login (2026-12-13)
+    // can cover several shops; Shopee returns one token pair for all of
+    // them and each shop refreshes it on its own from then on.
+    const { accessToken, refreshToken, expireIn, shopIds } = await exchangeCodeForToken(
+      redirect.code,
+      redirect.kind === "shop" ? redirect.shopId : { mainAccountId: redirect.mainAccountId },
+    );
+    if (shopIds.length === 0) {
+      return htmlResponse(
+        "No shop in this authorization",
+        "Shopee returned no shop for this main account. Open the authorization link again and tick the shop to connect.",
+        400,
+      );
+    }
+    for (const shopId of shopIds) {
+      await saveShopToken(shopId, accessToken, refreshToken, expireIn);
+    }
     return htmlResponse(
       "Shopee shop authorized",
-      `shop_id ${shopId} is now connected. Access token stored, expires in ${Math.round(expireIn / 60)} minutes — it will auto-refresh on future API calls.`,
+      `shop_id ${shopIds.join(", ")} ${shopIds.length === 1 ? "is" : "are"} now connected. Access token stored, expires in ${Math.round(expireIn / 60)} minutes — it will auto-refresh on future API calls.`,
       200,
     );
   } catch (err) {
