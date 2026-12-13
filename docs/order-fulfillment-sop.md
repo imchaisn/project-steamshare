@@ -285,11 +285,18 @@ the status, read live from UnpackCard.
 2. Get the seller key from UnpackCard (one secret per seller). Set in Vercel production:
    `UNPACKCARD_GIFT_SELLER_KEY=<key>`. `UNPACKCARD_API_URL` is optional; the default is
    `https://www.unpackcard.com` (**the www host**: the apex redirects, and a POST does not survive that).
-3. Create the Shopee listings, one per coin face (or one listing with a variation per face). Write
-   `giftcard-listings.json` **outside the repo** (it is public), shape in the header of
-   `scripts/seed-giftcard-listings.mjs`, then
-   `DB_PASSWORD=... GIFTCARD_LISTINGS_FILE=... node scripts/seed-giftcard-listings.mjs --dry-run`,
-   then again without `--dry-run`. An item with no row here is treated as a *game*.
+3. Create the Shopee listing and map it, with `scripts/giftcard-listing.mjs` (added 2026-12-13;
+   every write is a dry run until `--apply`):
+   - `--categories` lists candidate leaf categories; pick one.
+   - `--create --category=<id> --price-per-coin=<RM>` (packet `docs/publish-packets/unpackcard-giftcard.md`,
+     images `brand/unpackcard-giftcard-banner-1..9.png`, both outside git) makes ONE listing as an
+     **UNLIST draft** with a variation per face (SKU `UPC-GC-<coins>`) and maps every variation in
+     `giftcard_listings`. Publish it yourself from Seller Centre.
+   - Made the listing by hand instead? `--map=<item_id>` reads its variations (each named `<n> Coins`
+     or with SKU `UPC-GC-<n>`) and maps them. Re-run it after any variation change.
+   - `--check` (read only) confirms 0017, the mapped variations and that UnpackCard accepts the key.
+   The old route still works: `giftcard-listings.json` outside the repo + `seed-giftcard-listings.mjs`.
+   An item with no row in `giftcard_listings` is treated as a *game*.
 4. Set `SHOPEE_GIFTCARDS=true` in Vercel production **and redeploy** (see the trap below).
 5. Buy your own cheapest card from the live shop, and watch it end to end: the chat message, the
    link opening UnpackCard with the code filled in, the coins landing, the order shipped, and
