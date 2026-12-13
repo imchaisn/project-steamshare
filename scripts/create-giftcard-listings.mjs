@@ -36,10 +36,14 @@ const arg = (name) => {
 };
 const APPLY = process.argv.includes("--apply");
 const ALLOW_REFRESH = process.argv.includes("--allow-refresh");
+// Owner decision 2026-12-13 (overrides the 2026-12-11 rule FOR NOW): list the
+// gift cards in Steamshare's own shop until shop 2 is approved, then move them
+// (unlist here before creating them in shop 2: Shopee bans duplicates).
+const ALLOW_PRIMARY = process.argv.includes("--allow-primary-shop");
 const SHOP_ID = Number(arg("shop"));
 const PACK = arg("pack") ? resolve(arg("pack")) : "";
 if (!Number.isSafeInteger(SHOP_ID) || SHOP_ID <= 0 || !PACK) {
-  console.error("Usage: --shop=<shop_id> --pack=<listing pack dir> [--apply] [--allow-refresh]");
+  console.error("Usage: --shop=<shop_id> --pack=<listing pack dir> [--apply] [--allow-refresh] [--allow-primary-shop]");
   process.exit(1);
 }
 
@@ -85,7 +89,9 @@ const rest = async (path, init = {}) => {
 const rows = await rest("shopee_auth?select=shop_id,authorized_at,access_token_enc,refresh_token_enc,access_token_expires_at");
 const primary = Number(process.env.SHOPEE_PRIMARY_SHOP_ID) ||
   Number([...rows].sort((a, b) => Date.parse(a.authorized_at) - Date.parse(b.authorized_at))[0]?.shop_id);
-if (SHOP_ID === primary) {
+if (SHOP_ID === primary && ALLOW_PRIMARY) {
+  console.log(`NOTE: ${SHOP_ID} is Steamshare's own shop; allowed by --allow-primary-shop (owner, 2026-12-13, temporary).`);
+} else if (SHOP_ID === primary) {
   console.error(`REFUSING: ${SHOP_ID} is Steamshare's own shop. Gift cards go in the second shop only.`);
   process.exit(1);
 }
@@ -224,8 +230,18 @@ for (const l of pack.listings) {
   } else {
     console.log(`${l.key}: already created as item ${itemId}, reading its options`);
   }
-  const models = await apiGet("/api/v2/product/get_model_list", { item_id: itemId });
-  if (models.error) { console.error(`get_model_list ${l.key}: ${models.error} ${models.message}`); process.exit(1); }
+  // A fresh init_tier_variation can take a few seconds to show in get_model_list.
+  let models;
+  for (let tries = 0; tries < 6; tries++) {
+    models = await apiGet("/api/v2/product/get_model_list", { item_id: itemId });
+    if (models.error) { console.error(`get_model_list ${l.key}: ${models.error} ${models.message}`); process.exit(1); }
+    if (models.response?.tier_variation?.length && models.response?.model?.length) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (!models.response?.tier_variation?.length) {
+    console.error(`${l.key}: item ${itemId} still shows no coin options. Raw: ${JSON.stringify(models.response)}`);
+    process.exit(1);
+  }
   const labels = models.response.tier_variation[0].option_list.map((o) => o.option);
   for (const m of models.response.model) {
     const label = labels[m.tier_index[0]];
