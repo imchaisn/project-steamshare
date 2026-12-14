@@ -7,6 +7,28 @@ being committed (`c6e3673`, docs `6af203f`) and the **uncommitted round-5 workin
 restyle + Log out button, review fixes, section 1.11).
 **Status: NOTHING HERE IS DEPLOYED.** Nobody pushed, merged, migrated or wrote to anything live.
 
+> **Merged with `master` on 2026-12-14 (read this first).** Master moved on to `ede997e`
+> (`f5cc4ae`..`ede997e`: UnpackCard gift codes, a second Shopee shop, migration 0017, the
+> `/api/cron/shopee-tokens` keep-alive, `SHOPEE_GIFTCARDS` / `UNPACKCARD_GIFT_SELLER_KEY` /
+> `SHOPEE_PRIMARY_SHOP_ID`). Those are master's own changes, covered by master's docs, and are
+> what production is meant to run before this branch lands. **The baseline for this branch is
+> now `ede997e`, not `206d5bc`.** In particular the rollback target below is the **`ede997e`**
+> production deployment. Rolling back to a `206d5bc` build would also strip gift cards and the
+> second-shop fixes: paid gift-card orders would fall into `no_mapping`, cancelled ones would no
+> longer be voided, and with two rows in `shopee_auth` the old `limit(1)` could hand the game
+> shop's chat and ship calls the gift shop's token. Going back past `ede997e` therefore needs
+> `SHOPEE_GIFTCARDS=false` and a check that `shopee_auth` holds a single row.
+>
+> The merge itself changed three things beyond resolving conflicts:
+> - master's keep-alive sweep (`refreshQuietShopTokens`) now refreshes through this branch's
+>   token-refresh lease (`getValidAccessTokenWith(..., { force: true })`), so it can no longer
+>   spend the single-use refresh token at the same moment as a webhook or cron;
+> - the admin gift-card **Resend** asks Shopee for the order's live status first and refuses
+>   unless it is `paid`, so it cannot send codes while a cancel or return request is open
+>   (`IN_CANCEL` / `TO_RETURN`, "disputed") or after `CANCELLED`;
+> - the gift-card section sits in the new admin layout, with a "Gift cards" nav link.
+> Section references to `206d5bc` further down describe the state when this doc was written.
+
 Tags follow TEAM.md section 7: `FACT-V` means I ran or read it tonight. `FACT-S` means a repo file
 says so. `ASSUMPTION` means I inferred it. `UNVERIFIED` means it has to be checked before anyone
 relies on it.
@@ -52,7 +74,8 @@ Record the result as a dated `FACT-V` line in CHECKPOINT.md. **Never exercise su
 orders.** Each supplier order allows only about 5-6 redemptions (CHECKPOINT).
 
 **Rolling back any batch.** In the Vercel dashboard, open Deployments, pick the last good production
-deployment (the `206d5bc` build) and choose Instant Rollback / Promote. Alternatively, `git revert`
+deployment (the `ede997e` build since the 2026-12-14 merge; see the note at the top) and choose
+Instant Rollback / Promote. Alternatively, `git revert`
 the merge on `master` and push. **No batch needs a migration** (`FACT-V`: `git diff 206d5bc` touches
 nothing under `supabase/` or `scripts/`), so every rollback is code only. The data the new code
 writes is listed under each change.

@@ -12,7 +12,21 @@
 
 import { createAdminClient } from "@/utils/supabase/admin";
 import { encrypt, decrypt } from "@/lib/encryption";
-import { getValidAccessTokenWith, REFRESH_TIMEOUT_MS } from "@/lib/shopee-token-refresh";
+import {
+  getValidAccessTokenWith,
+  REFRESH_TIMEOUT_MS,
+  type RefreshDeps,
+} from "@/lib/shopee-token-refresh";
+
+/**
+ * The keep-alive sweep starts a shop's forced refresh only while this much of
+ * the cron's 60 s budget is left unspent: one refresh can take
+ * REFRESH_TIMEOUT_MS plus the save retries, and being killed between Shopee's
+ * answer and the save would spend the single-use token. Shops past the budget
+ * are skipped and retried next run (they still have days of token left).
+ */
+const SWEEP_BUDGET_MS = 60_000 - REFRESH_TIMEOUT_MS - 10_000;
+import { pickPrimaryShopRow, pickShopsToRefresh, type ShopTokenRow } from "@/lib/shopee-shops";
 
 /**
  * POST to a Shopee token endpoint with a hard timeout (review 2026-12-08:
@@ -146,30 +160,48 @@ interface TokenResponse {
   access_token: string;
   refresh_token: string;
   expire_in: number;
+  shop_id_list?: number[];
   error?: string;
   message?: string;
 }
 
-/** Exchange the one-time `code` (from the auth redirect) for tokens. */
+/**
+ * Exchange the one-time `code` (from the auth redirect) for tokens.
+ *
+ * Pass a shop id for a shop-account login, or `{ mainAccountId }` for a
+ * main-account login. A main-account login returns ONE token pair for every
+ * shop in `shop_id_list`; Shopee's docs say each shop then refreshes that
+ * shared refresh_token on its own and gets independent tokens from then on
+ * (spec §1.6), so the caller saves the same pair under every shop id.
+ */
 export async function exchangeCodeForToken(
   code: string,
-  shopId: number,
-): Promise<{ accessToken: string; refreshToken: string; expireIn: number }> {
+  target: number | { mainAccountId: number },
+): Promise<{ accessToken: string; refreshToken: string; expireIn: number; shopIds: number[] }> {
   const path = "/api/v2/auth/token/get";
   const { timestamp, sign } = await signPublic(path);
   const partnerId = requireEnv("SHOPEE_PARTNER_ID");
   const url = `${TOKEN_HOST}${path}?partner_id=${partnerId}&timestamp=${timestamp}&sign=${sign}`;
 
+  const who =
+    typeof target === "number" ? { shop_id: target } : { main_account_id: target.mainAccountId };
   const res = await postTokenEndpoint(
     url,
-    { code, shop_id: shopId, partner_id: Number(partnerId) },
+    { code, ...who, partner_id: Number(partnerId) },
     "GetAccessToken",
   );
   const data = (await res.json()) as TokenResponse;
   if (data.error) {
     throw new Error(`Shopee GetAccessToken failed: ${data.error} — ${data.message}`);
   }
-  return { accessToken: data.access_token, refreshToken: data.refresh_token, expireIn: data.expire_in };
+  const shopIds =
+    typeof target === "number" ? [target] : (data.shop_id_list ?? []).map(Number).filter((n) => n > 0);
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expireIn: data.expire_in,
+    shopIds,
+  };
 }
 
 /** Refresh a shop's access token. The refresh_token is single-use and rotates on every call. */
@@ -218,6 +250,13 @@ export async function saveShopToken(
   if (error) throw new Error(`Failed to save Shopee token: ${error.message}`);
 }
 
+type ShopAuthRow = ShopTokenRow & {
+  access_token_enc: string;
+  refresh_token_enc: string;
+  access_token_expires_at: string;
+  updated_at: string;
+};
+
 interface StoredShopToken {
   shopId: number;
   accessToken: string;
@@ -229,16 +268,27 @@ interface StoredShopToken {
 }
 
 /**
- * Read + decrypt the stored token row. Steamshare runs a single shop today,
- * so with no shopId given this returns the one row on file — pass shopId
- * explicitly if that ever changes.
+ * Read + decrypt the stored token row for `shopId`.
+ *
+ * With no shopId this returns STEAMSHARE'S shop: SHOPEE_PRIMARY_SHOP_ID if
+ * set, otherwise the shop authorized first (see pickPrimaryShopRow). Since
+ * 2026-12-13 a second shop (UnpackCard gift codes) can sit in shopee_auth, so
+ * "the one row on file" is no longer a safe default.
  */
 export async function getStoredShopToken(shopId?: number): Promise<StoredShopToken | null> {
   const supabase = createAdminClient();
-  let query = supabase.from("shopee_auth").select("*");
-  query = shopId ? query.eq("shop_id", shopId) : query.limit(1);
-  const { data, error } = await query.maybeSingle();
-  if (error || !data) return null;
+  let found: ShopAuthRow | null = null;
+  if (shopId) {
+    const res = await supabase.from("shopee_auth").select("*").eq("shop_id", shopId).maybeSingle();
+    if (res.error || !res.data) return null;
+    found = res.data as ShopAuthRow;
+  } else {
+    const res = await supabase.from("shopee_auth").select("*");
+    if (res.error || !res.data) return null;
+    found = pickPrimaryShopRow(res.data as ShopAuthRow[], process.env.SHOPEE_PRIMARY_SHOP_ID);
+  }
+  if (!found) return null;
+  const data = found;
 
   return {
     shopId: data.shop_id,
@@ -265,7 +315,12 @@ export async function getStoredShopToken(shopId?: number): Promise<StoredShopTok
  * lib/shopee-token-refresh.ts (finding 2026-12-08).
  */
 export async function getValidAccessToken(shopId?: number): Promise<string> {
-  return getValidAccessTokenWith({
+  return getValidAccessTokenWith(refreshDepsFor(shopId));
+}
+
+/** The database side of the refresh protocol, for one shop (or the primary). */
+function refreshDepsFor(shopId?: number): RefreshDeps {
+  return {
     read: () => getStoredShopToken(shopId),
     claim: async (id, expectedUpdatedAt, claimAt) => {
       const supabase = createAdminClient();
@@ -298,5 +353,59 @@ export async function getValidAccessToken(shopId?: number): Promise<string> {
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
     log: (line) => console.error(line),
-  });
+  };
+}
+
+export interface TokenSweepResult {
+  shops: number;
+  refreshed: number[];
+  failed: { shopId: number; error: string }[];
+  /** Refresh token already dead: the shop owner must authorize again. */
+  expired: number[];
+}
+
+/**
+ * Keep every authorized shop's refresh token alive (daily cron).
+ *
+ * A shop with no API traffic never refreshes itself, and its refresh token
+ * dies after 30 days, after which only a fresh authorization by the shop
+ * owner brings it back. This refreshes each shop whose refresh token has
+ * under REFRESH_WHEN_DAYS_LEFT days left; busy shops are skipped.
+ */
+export async function refreshQuietShopTokens(
+  nowMs = Date.now(),
+  clock: () => number = Date.now,
+): Promise<TokenSweepResult> {
+  const startedAt = clock();
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from("shopee_auth")
+    .select("shop_id, authorized_at, refresh_token_expires_at");
+  if (error) throw new Error(`Failed to read shopee_auth: ${error.message}`);
+  const rows = (data ?? []) as ShopTokenRow[];
+
+  const result: TokenSweepResult = { shops: rows.length, refreshed: [], failed: [], expired: [] };
+  for (const r of rows) {
+    if (new Date(r.refresh_token_expires_at).getTime() <= nowMs) result.expired.push(Number(r.shop_id));
+  }
+  for (const r of pickShopsToRefresh(rows, nowMs)) {
+    const shopId = Number(r.shop_id);
+    if (clock() - startedAt > SWEEP_BUDGET_MS) {
+      result.failed.push({ shopId, error: "skipped: out of time this run; retried next run" });
+      continue;
+    }
+    try {
+      // Through the same claim/lease as every other caller (merge 2026-12-14):
+      // a webhook or cron for this shop refreshing at the same moment would
+      // otherwise spend the single-use refresh token twice and lock the shop
+      // out. A forced call never waits on someone else's lease (it throws
+      // RefreshBusyError instead), so resolving means THIS call refreshed and
+      // saved the new pair.
+      await getValidAccessTokenWith(refreshDepsFor(shopId), { force: true });
+      result.refreshed.push(shopId);
+    } catch (err) {
+      result.failed.push({ shopId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return result;
 }

@@ -4,6 +4,7 @@ import {
   CLAIM_LEASE_MS,
   claimLeaseActive,
   getValidAccessTokenWith,
+  RefreshBusyError,
   uniqueClaimAt,
   type RefreshDeps,
   type StoredTokenRow,
@@ -420,4 +421,98 @@ test("a failed refresh logs 'released' with the re-authorise hint; a failed clai
   assert.ok(claimLog, h2.calls.logs.join("\n"));
   assert.match(claimLog, /before any refresh was sent/);
   assert.doesNotMatch(claimLog, /re-authorised/);
+});
+
+/* ── force (the keep-alive sweep, merged from master 2026-12-14) ───────── */
+
+test("force refreshes a token that is far from expiry, through the claim", async () => {
+  const claims: string[] = [];
+  const h = harness({
+    row: {
+      shopId: 9,
+      accessToken: "fresh",
+      refreshToken: "ageing-refresh",
+      accessTokenExpiresAt: new Date(NOW + 3 * 3600_000),
+      updatedAt: "2026-12-01T00:00:00.000000+00:00",
+    },
+  });
+  const realClaim = h.deps.claim;
+  h.deps.claim = async (shop, expected, claimAt) => {
+    claims.push(claimAt);
+    return realClaim(shop, expected, claimAt);
+  };
+  assert.equal(await getValidAccessTokenWith(h.deps, { force: true }), "new-access");
+  assert.equal(claims.length, 1, "a forced refresh still claims first");
+  assert.equal(h.calls.refresh, 1);
+  assert.equal(h.getRow().refreshToken, "new-refresh");
+});
+
+test("without force the same fresh token is returned untouched", async () => {
+  const h = harness({
+    row: {
+      shopId: 9,
+      accessToken: "fresh",
+      refreshToken: "ageing-refresh",
+      accessTokenExpiresAt: new Date(NOW + 3 * 3600_000),
+      updatedAt: "2026-12-01T00:00:00.000000+00:00",
+    },
+  });
+  assert.equal(await getValidAccessTokenWith(h.deps), "fresh");
+  assert.equal(h.calls.refresh, 0);
+});
+
+test("force does not refresh or wait while another caller holds the lease", async () => {
+  const h = harness({
+    row: {
+      shopId: 9,
+      accessToken: "old-access",
+      refreshToken: "r",
+      accessTokenExpiresAt: new Date(NOW - 1000),
+      updatedAt: new Date(NOW - 2000).toISOString(), // claimed 2 s ago
+    },
+  });
+  let slept = 0;
+  h.deps.sleep = async () => {
+    slept += 1;
+  };
+  await assert.rejects(getValidAccessTokenWith(h.deps, { force: true }), RefreshBusyError);
+  assert.equal(h.calls.refresh, 0, "the single-use token is left to the lease holder");
+  assert.equal(slept, 0, "a forced call never waits out someone else's lease");
+});
+
+test("force that loses the claim to another caller does not wait either", async () => {
+  const h = harness({
+    row: {
+      shopId: 9,
+      accessToken: "fresh",
+      refreshToken: "r",
+      accessTokenExpiresAt: new Date(NOW + 3 * 3600_000),
+      updatedAt: "2026-12-01T00:00:00.000000+00:00",
+    },
+  });
+  h.deps.claim = async () => {
+    h.setRow({ ...h.getRow(), updatedAt: "claimed-by-other" });
+    return false;
+  };
+  await assert.rejects(getValidAccessTokenWith(h.deps, { force: true }), RefreshBusyError);
+  assert.equal(h.calls.refresh, 0);
+});
+
+test("a forced refresh that fails releases its lease like any other", async () => {
+  const h = harness({
+    row: {
+      shopId: 9,
+      accessToken: "fresh",
+      refreshToken: "r",
+      accessTokenExpiresAt: new Date(NOW + 3 * 3600_000),
+      updatedAt: "2026-12-01T00:00:00.000000+00:00",
+    },
+    refresh: async () => {
+      throw new Error("shopee 500");
+    },
+  });
+  const before = h.getRow().updatedAt;
+  await assert.rejects(getValidAccessTokenWith(h.deps, { force: true }), /shopee 500/);
+  assert.equal(h.getRow().updatedAt, before, "lease given back");
+  assert.equal(h.calls.releases, 1);
 });

@@ -63,12 +63,17 @@ Object.assign(process.env, {
   SHOPEE_AUTO_SHIP: "true",
   // Off by default so "one chat send" means exactly one; turned on per test.
   SHOPEE_RECEIPT_NUDGE: "false",
+  // Gift cards (master, 2026-12-13) stay off: these tests drive the game path,
+  // and an owner's .env.local with SHOPEE_GIFTCARDS=true would add Supabase
+  // calls to giftcard_listings that the fake does not expect.
+  SHOPEE_GIFTCARDS: "false",
   ACCOUNTS_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
   NEXT_PUBLIC_SUPABASE_URL: "http://supabase.invalid",
   SUPABASE_SERVICE_ROLE_KEY: "test-service-role-not-a-real-secret",
 });
 for (const name of [
   "SHOPEE_SHOP_ID",
+  "SHOPEE_PRIMARY_SHOP_ID",
   "SHOPEE_AUTH_HOST",
   "SHOPEE_SELLERCHAT_SEND_PATH",
   "SHOPEE_SELLERCHAT_RECIPIENT_PATH",

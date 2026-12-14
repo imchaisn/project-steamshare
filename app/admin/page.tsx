@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Logo } from "@/components/Logo";
 import { AlertIcon, KeyIcon } from "@/components/Icons";
+import { GiftcardsSection } from "@/components/GiftcardsSection";
 import styles from "./admin.module.css";
 
 interface Account {
@@ -99,6 +100,7 @@ const SECTIONS = [
   { id: "links", label: "Links" },
   { id: "redemptions", label: "Redemptions" },
   { id: "orders", label: "Orders" },
+  { id: "giftcards", label: "Gift cards" },
   { id: "access-log", label: "Access log" },
 ] as const;
 
@@ -1127,6 +1129,16 @@ export default function AdminDashboard() {
               </FormActions>
             </AddForm>
           </Section>
+
+          {/* ---- Gift cards (UnpackCard) --------------------------------- */}
+          {/* Merged from master 2026-12-14: the section keeps its own markup
+              and data loading; the frame gives it the new panel look and a
+              nav anchor. */}
+          <div id="giftcards" className="frame frame--tight scroll-mt-20">
+            <div className="panel p-4 sm:p-6">
+              <GiftcardsSection />
+            </div>
+          </div>
 
           {/* ---- Code access log ----------------------------------------- */}
           <Section id="access-log" title="Code access log" count={loaded ? logs.length : undefined}>

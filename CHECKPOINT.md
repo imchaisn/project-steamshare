@@ -25,6 +25,13 @@ no buyer message was sent. Nine commits (`git log 206d5bc..HEAD`: `eec5b59`, `54
 `app/admin/admin.module.css`, item 8 below). The deploy plan, risks and rollback for every change
 are in `docs/overnight-2026-12-08-deploy-checklist.md`.
 
+**2026-12-14: merged with `master` at `ede997e`** (gift cards, second shop, migration 0017, the
+`/api/cron/shopee-tokens` keep-alive). The branch's baseline and rollback target are now
+`ede997e`, not `206d5bc`. Rolling back to `206d5bc` would remove gift cards and the second-shop
+fixes too. The merge also routed the keep-alive sweep through the token-refresh lease and made
+the gift-card Resend refuse unless Shopee says the order is `paid`. Details are at the top of the
+deploy checklist.
+
 ### What changed on this branch
 
 1. **Buyer-site redesign** (`eec5b59`). Shared `SiteHeader` / `SiteFooter` / `Icons` components;

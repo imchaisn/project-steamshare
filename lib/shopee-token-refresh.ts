@@ -167,11 +167,42 @@ export function uniqueClaimAt(nowMs: number, random: () => number = Math.random)
   return `${iso.slice(0, -1)}${micros}Z`;
 }
 
-export async function getValidAccessTokenWith(deps: RefreshDeps): Promise<string> {
-  return attempt(deps, 0);
+export interface RefreshOptions {
+  /**
+   * Refresh even though the access token is far from expiry. Used by the
+   * daily keep-alive sweep (refreshQuietShopTokens, lib/shopee-auth.ts) for a
+   * quiet shop whose REFRESH token is ageing. It goes through the same claim,
+   * lease, release and save-retry path as every other caller, so it can never
+   * spend the single-use refresh token at the same moment as a webhook or a
+   * cron (merge of master's second-shop sweep, 2026-12-14).
+   *
+   * A forced refresh NEVER waits: if another caller holds the lease (or wins
+   * the claim) it throws RefreshBusyError at once. The sweep runs under a 60 s
+   * function limit, and waiting out a lease (up to LOSER_WAIT_MS) and then
+   * refreshing (up to REFRESH_TIMEOUT_MS) could get it killed between Shopee's
+   * answer and the save, spending the token. A busy shop has days of refresh
+   * token left; the next run tries again. So a forced call that RESOLVES has
+   * refreshed and saved through its own claim.
+   */
+  force?: boolean;
 }
 
-async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
+/** A forced refresh found another refresh in progress and did nothing. */
+export class RefreshBusyError extends Error {
+  constructor(shopId: number) {
+    super(`another token refresh for shop ${shopId} is in progress; skipped, retried next run`);
+    this.name = "RefreshBusyError";
+  }
+}
+
+export async function getValidAccessTokenWith(
+  deps: RefreshDeps,
+  opts: RefreshOptions = {},
+): Promise<string> {
+  return attempt(deps, 0, opts.force === true);
+}
+
+async function attempt(deps: RefreshDeps, takeovers: number, force = false): Promise<string> {
   const stored = await deps.read();
   if (!stored) {
     throw new Error(
@@ -179,7 +210,7 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
     );
   }
 
-  if (stored.accessTokenExpiresAt.getTime() - deps.now() > REFRESH_BUFFER_MS) {
+  if (!force && stored.accessTokenExpiresAt.getTime() - deps.now() > REFRESH_BUFFER_MS) {
     return stored.accessToken;
   }
 
@@ -187,7 +218,8 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
   // flight with the stored refresh token. Claiming again would spend that
   // single-use token a second time.
   if (claimLeaseActive(stored.updatedAt, deps.now())) {
-    return waitForOtherRefresh(deps, stored, takeovers);
+    if (force) throw new RefreshBusyError(stored.shopId);
+    return waitForOtherRefresh(deps, stored, takeovers, force);
   }
 
   const claimAt = uniqueClaimAt(deps.now());
@@ -211,7 +243,8 @@ async function attempt(deps: RefreshDeps, takeovers: number): Promise<string> {
           `refreshing without the concurrency guard. Check the claim filter.`,
       );
     } else {
-      return waitForOtherRefresh(deps, stored, takeovers);
+      if (force) throw new RefreshBusyError(stored.shopId);
+      return waitForOtherRefresh(deps, stored, takeovers, force);
     }
   }
 
@@ -304,6 +337,7 @@ async function waitForOtherRefresh(
   deps: RefreshDeps,
   original: StoredTokenRow,
   takeovers: number,
+  force = false,
 ): Promise<string> {
   for (let poll = 0; poll <= LOSER_POLLS; poll++) {
     if (poll > 0) await deps.sleep(LOSER_POLL_MS);
@@ -322,7 +356,7 @@ async function waitForOtherRefresh(
     ) {
       // The winner released its lease (failed) or died and let it lapse, and
       // the token is still the old one: nobody is refreshing. Claim it.
-      return attempt(deps, takeovers + 1);
+      return attempt(deps, takeovers + 1, force);
     }
   }
   throw new Error(
