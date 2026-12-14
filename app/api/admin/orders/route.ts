@@ -202,7 +202,7 @@ export async function PATCH(request: Request) {
   if (touchesMapping) {
     const { data: lines, error: linesError } = await supabase
       .from("order_games")
-      .select("id")
+      .select("id, account_game_id")
       .eq("order_id", id);
 
     if (linesError && !isMissingOrderGames(linesError)) {
@@ -211,7 +211,16 @@ export async function PATCH(request: Request) {
     // PRE-0014: no game lines exist, so there is nothing to propagate to and
     // the order-level columns below are still the only mapping there is.
 
-    const lineIds = ((lines ?? []) as Array<{ id: string }>).map((l) => l.id);
+    // Count only lines that HOLD a game. fulfillOrder() writes a placeholder
+    // line (account_game_id null) for every item it could not serve, so a
+    // partial order with one served game has two lines but one game to map;
+    // counting placeholders refused that order with a 409 (review 2026-12-08).
+    // A placeholder has no account and so no code source to point anywhere.
+    const lineIds = (
+      (lines ?? []) as Array<{ id: string; account_game_id: string | null }>
+    )
+      .filter((l) => l.account_game_id !== null && l.account_game_id !== undefined)
+      .map((l) => l.id);
     if (lineIds.length > 1) {
       return NextResponse.json(
         {

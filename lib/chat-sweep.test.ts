@@ -158,11 +158,15 @@ test("no reply ever makes a forbidden claim", () => {
   }
 });
 
-test("no reply links to /games while that URL redirects to the admin login", () => {
-  // FACT-V 2026-09-08: https://www.gameshare.space/games -> 307 -> /admin/login.
-  // Sending a buyer to a staff login form is worse than sending them nowhere.
+test("no template reply links to /games", () => {
+  // HISTORY: added when /games 307'd to /admin/login (FACT-V 2026-09-08). That
+  // reason is GONE — proxy.ts lists /games as public since f62fcb1.
+  // Kept deliberately (2026-12-08) for a different reason: these templates
+  // answer buyers who already have an order, and chat-ai.ts's link validator
+  // also rejects /games. Allowing the catalogue link is a product call that
+  // must change BOTH together — do not drop only this test.
   for (const k of ALL_KINDS) {
-    assert.ok(!buildReply(k).includes("/games"), `${k} links to the unshipped /games page`);
+    assert.ok(!buildReply(k).includes("/games"), `${k} links to /games`);
   }
 });
 
@@ -343,4 +347,72 @@ test("REGRESSION: the conversation list is read NEWEST-first (direction 'older')
   // direction "older" with no cursor starts from the newest conversation.
   assert.equal(CONVERSATION_LIST_PARAMS.direction, "older");
   assert.equal(CONVERSATION_LIST_PARAMS.type, "all");
+});
+
+// ── Send failures stay with one conversation (finding 2026-12-08) ────────
+// A token refresh that threw inside the send path used to escape
+// runChatSweep, losing every result, escalation and stale warning of the run.
+
+test("sendSafely turns a thrown send into an ordinary failed result", async () => {
+  const { sendSafely } = await import("./chat-sweep.ts");
+  const out = await sendSafely(async () => {
+    throw new Error("Shopee RefreshAccessToken failed");
+  });
+  assert.equal(out.ok, false);
+  assert.match(out.detail, /RefreshAccessToken/);
+});
+
+test("sendSafely passes a normal result through untouched", async () => {
+  const { sendSafely } = await import("./chat-sweep.ts");
+  assert.deepEqual(await sendSafely(async () => ({ ok: true, detail: "sent" })), { ok: true, detail: "sent" });
+});
+
+// ── The reply limit counts replies, not reads (finding 2026-12-08) ───────
+
+function cand(id: string) {
+  return {
+    conversationId: id,
+    buyerId: `b${id}`,
+    buyerName: `n${id}`,
+    text: "hi",
+    kind: "holding" as const,
+    ageHours: 1,
+  };
+}
+
+test("skipped and unreadable threads do not use up the reply limit", async () => {
+  const { gatherThreadsToAnswer } = await import("./chat-sweep.ts");
+  const candidates = Array.from({ length: 13 }, (_, i) => cand(String(i + 1)));
+  // Threads 1-5 already got an auto-assist; thread 6 cannot be read.
+  const out = await gatherThreadsToAnswer(
+    candidates,
+    async (c) => {
+      const n = Number(c.conversationId);
+      if (n === 6) throw new Error("get_message failed");
+      return { messages: [], alreadyAssisted: n <= 5 };
+    },
+    { limit: 5, maxReads: 20 },
+  );
+  assert.deepEqual(
+    out.pending.map((p) => p.candidate.conversationId),
+    ["7", "8", "9", "10", "11"],
+  );
+  assert.equal(out.skipped.length, 5);
+  assert.equal(out.errors.length, 1);
+});
+
+test("the number of threads read is still capped", async () => {
+  const { gatherThreadsToAnswer } = await import("./chat-sweep.ts");
+  const candidates = Array.from({ length: 30 }, (_, i) => cand(String(i + 1)));
+  let reads = 0;
+  const out = await gatherThreadsToAnswer(
+    candidates,
+    async () => {
+      reads += 1;
+      return { messages: [], alreadyAssisted: true };
+    },
+    { limit: 10, maxReads: 20 },
+  );
+  assert.equal(reads, 20);
+  assert.equal(out.pending.length, 0);
 });

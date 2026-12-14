@@ -1,0 +1,66 @@
+name: Tests
+
+# Typecheck + the lib unit tests, on every pull request and on every push to a
+# branch other than master. Same commands as local: `npm run typecheck` and
+# `npm test` (see package.json).
+#
+# This workflow only reads the code. It does NOT deploy (Vercel deploys master
+# on its own), it never calls the live site, Shopee, Steam or Supabase, it has
+# no schedule, and it uses NO repository secrets — so fork pull requests on
+# this public repo run it the same way.
+#
+# The one env var a test needs is ACCOUNTS_ENCRYPTION_KEY (lib/encryption.test.ts
+# round-trips a value). The job makes a fresh random 32-byte key for each run;
+# it encrypts nothing real and is thrown away when the run ends.
+
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch or PR replaces the run still going.
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      # The repo pins no Node version (no engines field, no .nvmrc). 24 is the
+      # current LTS. The test command needs Node >= 22.9 (--env-file-if-exists
+      # and type stripping). If Vercel's project setting differs, match it here.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Make a throwaway encryption key for the tests
+        run: |
+          KEY="$(openssl rand -base64 32)"
+          echo "::add-mask::${KEY}"
+          echo "ACCOUNTS_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
+
+      # .next/ and next-env.d.ts are gitignored. typegen writes the route type
+      # helpers (PageProps, RouteContext, ...) without a full build, so tsc
+      # checks route usage the way `next build` would.
+      - name: Generate Next.js route types
+        run: npx next typegen
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test

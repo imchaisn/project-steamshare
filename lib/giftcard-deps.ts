@@ -1,6 +1,7 @@
 import { createAdminClient } from "@/utils/supabase/admin";
 import { sendBuyerMessage } from "@/lib/shopee-chat";
 import { shipOrder } from "@/lib/shopee-logistics";
+import { describePaymentState, getOrderDetail } from "@/lib/shopee-api";
 import { createGiftcardStore, type GiftcardDeps } from "@/lib/giftcard-orders";
 import { issueGiftCodes, voidGiftCodes } from "@/lib/unpackcard-giftcards";
 
@@ -27,6 +28,7 @@ export function createGiftcardDeps(
     voidCodes: (params) => voidGiftCodes(params),
     sendMessage: (params) => sendBuyerMessage(params),
     ship: (params) => shipOrder(params),
+    orderState: async ({ orderSn, shopId }) => describePaymentState(await getOrderDetail(orderSn, shopId)),
     log: console,
   };
 }

@@ -108,6 +108,49 @@ export type LookupOutcome = "success" | "unavailable" | "failure" | "blocked";
 /** Outcomes costing FAILED_ATTEMPT_WEIGHT rather than SUCCESSFUL_ATTEMPT_WEIGHT. */
 export const HEAVY_OUTCOMES: readonly LookupOutcome[] = ["failure", "blocked"];
 
+/**
+ * Outcome written to a lookup_attempts row RESERVED before the check, and
+ * overwritten with the real outcome when the request finishes. Counted at the
+ * light weight in the per-order bucket and at the heavy weight in the per-IP
+ * bucket (pendingWeightFor). A request killed mid-flight
+ * leaves its row "pending", which still counts — the safe direction.
+ * `outcome` is plain text in 0004, so no migration is needed.
+ */
+export const PENDING_OUTCOME = "pending";
+
+/**
+ * Does this bucket's score block the request?
+ *
+ * `selfIncluded` is true when the request reserved its own row before the
+ * check (the normal path since 2026-12-08), so the score already contains
+ * this request at its pending weight (`selfWeight`, see pendingWeightFor);
+ * taking it back out keeps the
+ * documented rule "exactly `limit` successful attempts fit in a window".
+ * False is the old path (reservation failed): the score is history only.
+ */
+export function isOverLimit(
+  score: number,
+  limit: number,
+  selfIncluded: boolean,
+  selfWeight: number = SUCCESSFUL_ATTEMPT_WEIGHT,
+): boolean {
+  const history = selfIncluded ? score - selfWeight : score;
+  return history >= limit;
+}
+
+/**
+ * Weight of an UNSETTLED ("pending") row in a bucket. The per-IP bucket
+ * scores in-flight rows at FAILED_ATTEMPT_WEIGHT: a parallel enumeration
+ * burst from one host would otherwise be scored while every row is still
+ * light, and get about 3x the failure budget (review 2026-12-08). A row
+ * settles to its real weight when the request finishes, so sequential
+ * legitimate traffic is unaffected. The per-order bucket keeps pending rows
+ * light, so a buyer's own parallel presses are not penalised.
+ */
+export function pendingWeightFor(column: "ip" | "order_id"): number {
+  return column === "ip" ? FAILED_ATTEMPT_WEIGHT : SUCCESSFUL_ATTEMPT_WEIGHT;
+}
+
 export type RateLimitScope = "order" | "ip";
 
 export interface RateLimitResult {

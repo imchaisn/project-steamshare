@@ -208,6 +208,13 @@ export interface GiftcardDeps {
     buyerUserId?: number;
   }) => Promise<SendResult>;
   ship: (params: { orderSn: string; shopId?: number }) => Promise<ShipResult>;
+  /**
+   * The order's payment state as lib/shopee-order-status.ts describePaymentState()
+   * names it ("paid", "disputed", "unpaid", "cancelled", "unknown_status"),
+   * read live from Shopee. Only the admin Resend asks: the webhook already has
+   * the order detail. Throws when Shopee cannot be asked.
+   */
+  orderState: (params: { orderSn: string; shopId?: number }) => Promise<string>;
   log: GiftcardLogger;
   now?: () => string;
 }
@@ -853,6 +860,14 @@ export type ResendResult =
  * After a successful send it does what the webhook would have: the nudge, and
  * the ship call, unless the order also has game items (then the game path owns
  * both). Both obey their usual env switches.
+ *
+ * It asks Shopee for the order's CURRENT status first and sends only while it
+ * is "paid" (merge with the 2026-12-08 hardening, 2026-12-14). The webhook
+ * delivers nothing while a buyer's cancellation or return request is open
+ * (IN_CANCEL / TO_RETURN, "disputed") or once the order is CANCELLED, and a
+ * held order's red row must not become a way round that: a refund does not
+ * take codes back. A CANCELLED order whose void failed (voided_at released)
+ * is caught here too. If Shopee cannot be asked, nothing is sent.
  */
 export async function resendGiftcardOrder(
   deps: GiftcardDeps,
@@ -889,6 +904,29 @@ export async function resendGiftcardOrder(
 
   const shopId = toOptionalId(current.order.shop_id);
   const buyerUserId = toOptionalId(current.order.buyer_user_id);
+
+  let state: string;
+  try {
+    state = await deps.orderState({ orderSn, shopId });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: `Could not read this order's status from Shopee, so nothing was sent. Try again shortly. (${safeDetail(errText(err))})`,
+    };
+  }
+  if (state !== "paid") {
+    const why =
+      state === "disputed"
+        ? "the buyer has asked to cancel or return it (IN_CANCEL / TO_RETURN). Decide the request in " +
+          "Seller Centre first: if it is rejected, the next Shopee push delivers the codes; if it is " +
+          "accepted, the cancellation voids them."
+        : state === "cancelled"
+          ? "it is CANCELLED. Sending codes to a refunded buyer gives them away; press Void unused codes " +
+            "instead if the void did not complete."
+          : `its Shopee status is "${state}", not paid.`;
+    return { ok: false, status: 409, error: `Resend refused: ${why}` };
+  }
 
   const result = await deliverOnce(deps, {
     orderSn,

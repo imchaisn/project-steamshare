@@ -63,3 +63,30 @@ test("the limit never decreases as games are added", () => {
     previous = limit;
   }
 });
+
+// ── Reserve-then-check (finding 2026-12-08) ──────────────────────────────
+// The attempt used to be written only AFTER it resolved (up to ~35 s later
+// on the supplier path), so a burst of parallel requests all saw the same
+// old score and all got through. Now each request reserves its row first
+// and the score it reads INCLUDES itself.
+
+test("with its own reserved row counted, exactly `limit` attempts still fit", async () => {
+  const { isOverLimit, PENDING_OUTCOME, HEAVY_OUTCOMES } = await import("./rate-limit-constants.ts");
+  // 19 earlier + this one = 20: allowed (the 20th fits).
+  assert.equal(isOverLimit(20, 20, true), false);
+  // 20 earlier + this one = 21: blocked.
+  assert.equal(isOverLimit(21, 20, true), true);
+  // Old path (nothing reserved): score excludes self, unchanged behaviour.
+  assert.equal(isOverLimit(19, 20, false), false);
+  assert.equal(isOverLimit(20, 20, false), true);
+  // A pending row costs the light weight, never the heavy one.
+  assert.ok(!(HEAVY_OUTCOMES as readonly string[]).includes(PENDING_OUTCOME));
+});
+
+test("a burst sees every earlier in-flight request, so it cannot all pass", async () => {
+  const { isOverLimit } = await import("./rate-limit-constants.ts");
+  let allowed = 0;
+  // Request k (1-based) reads k pending rows: everyone before it, plus itself.
+  for (let k = 1; k <= 200; k++) if (!isOverLimit(k, 20, true)) allowed += 1;
+  assert.equal(allowed, 20);
+});

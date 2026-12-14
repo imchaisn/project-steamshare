@@ -167,7 +167,7 @@ test("isSupplierSite accepts only the two known sites", () => {
 test("totpCode returns a 5-character code for an account holding a seed", async () => {
   const result = await totpCode(
     {
-      username: "ssp266",
+      username: "<steam-acct-4>",
       code_source: "totp",
       supplier_site: null,
       supplier_order_id: null,
@@ -408,7 +408,7 @@ const TEST_SECRET = "AQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 const identity = async (s: string) => s;
 
 const totpAccount = {
-  username: "ssp266",
+  username: "<steam-acct-4>",
   code_source: "totp",
   supplier_site: null,
   supplier_order_id: null,

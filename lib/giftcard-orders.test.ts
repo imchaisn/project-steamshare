@@ -28,6 +28,12 @@ import type { GiftApiFailure, GiftLine, IssueResult, RedeemedCode, VoidResult } 
 // conditional update (the fake does, by construction) or that Shopee and
 // UnpackCard behave as the fakes do. See the report for what was not run.
 
+// These switches are read from process.env, and `npm test` loads .env.local
+// (--env-file-if-exists), so pin them: an owner's local SHOPEE_RECEIPT_NUDGE=false
+// or SHOPEE_AUTO_SHIP=true must not flip what the Resend tests expect.
+process.env.SHOPEE_RECEIPT_NUDGE = "true";
+delete process.env.SHOPEE_AUTO_SHIP;
+
 const ORDER = "261211ABCDEFGH";
 const AT = "2026-12-11T08:00:00.000Z";
 
@@ -183,6 +189,9 @@ interface Rig {
   sendResults: SendResult[];
   shipResults: ShipResult[];
   voidResults: VoidResult[];
+  /** Shopee payment states the Resend status check returns, in order. Empty = "paid". */
+  states: (string | Error)[];
+  stateCalls: string[];
 }
 
 function rig(): Rig {
@@ -198,6 +207,8 @@ function rig(): Rig {
     sendResults: [],
     shipResults: [],
     voidResults: [],
+    states: [],
+    stateCalls: [],
     deps: undefined as unknown as GiftcardDeps,
   };
   r.deps = {
@@ -224,6 +235,12 @@ function rig(): Rig {
     ship: async (p) => {
       r.shipCalls.push(p.orderSn);
       return r.shipResults.shift() ?? { shipped: true, detail: "shipped" };
+    },
+    orderState: async (p) => {
+      r.stateCalls.push(p.orderSn);
+      const next = r.states.shift() ?? "paid";
+      if (next instanceof Error) throw next;
+      return next;
     },
     log: {
       info: (m) => r.logs.info.push(m),
@@ -532,6 +549,53 @@ test("Resend when the send fails again says so and leaves the latch released", a
   const res = await resendGiftcardOrder(r.deps, { orderSn: ORDER });
   assert.equal(res.ok, false);
   assert.equal(r.store.orders.get(ORDER)!.delivered_at, null);
+});
+
+test("Resend is refused while the buyer's cancel or return request is open (disputed)", async () => {
+  const r = rig();
+  r.sendResults.push({ sent: false, detail: "rejected" });
+  await processGiftcardOrder(r.deps, { ...base, lines: [LINE_100] });
+  r.states.push("disputed");
+  const res = await resendGiftcardOrder(r.deps, { orderSn: ORDER });
+  assert.deepEqual([res.ok, !res.ok && res.status], [false, 409]);
+  assert.match(!res.ok ? res.error : "", /cancel or return/);
+  assert.equal(deliveryMessages(r).length, 1, "no codes go to a buyer asking for a refund");
+  assert.equal(r.shipCalls.length, 0);
+  assert.equal(r.store.orders.get(ORDER)!.delivered_at, null);
+});
+
+test("Resend is refused on a CANCELLED order whose void did not complete", async () => {
+  const r = rig();
+  r.sendResults.push({ sent: false, detail: "rejected" });
+  await processGiftcardOrder(r.deps, { ...base, lines: [LINE_100] });
+  r.states.push("cancelled");
+  const res = await resendGiftcardOrder(r.deps, { orderSn: ORDER });
+  assert.deepEqual([res.ok, !res.ok && res.status], [false, 409]);
+  assert.match(!res.ok ? res.error : "", /Void unused codes/);
+  assert.equal(deliveryMessages(r).length, 1);
+});
+
+test("Resend sends nothing when Shopee cannot be asked for the status", async () => {
+  const r = rig();
+  r.sendResults.push({ sent: false, detail: "rejected" });
+  await processGiftcardOrder(r.deps, { ...base, lines: [LINE_100] });
+  r.states.push(new Error("shopee timeout"));
+  const res = await resendGiftcardOrder(r.deps, { orderSn: ORDER });
+  assert.deepEqual([res.ok, !res.ok && res.status], [false, 502]);
+  assert.equal(deliveryMessages(r).length, 1);
+});
+
+test("Resend checks the status of the right order, and only after the latch checks", async () => {
+  const delivered = rig();
+  await processGiftcardOrder(delivered.deps, { ...base, lines: [LINE_100] });
+  await resendGiftcardOrder(delivered.deps, { orderSn: ORDER });
+  assert.deepEqual(delivered.stateCalls, [], "a delivered order is refused without calling Shopee");
+
+  const r = rig();
+  r.sendResults.push({ sent: false, detail: "rejected" });
+  await processGiftcardOrder(r.deps, { ...base, lines: [LINE_100] });
+  await resendGiftcardOrder(r.deps, { orderSn: ORDER });
+  assert.deepEqual(r.stateCalls, [ORDER]);
 });
 
 // ── Void on cancel ───────────────────────────────────────────────────────

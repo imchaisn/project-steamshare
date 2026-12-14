@@ -11,6 +11,12 @@
  *   - lib/chat-sweep.ts told the chat AI every delivered order was
  *     "not delivered yet".
  * Read delivery from the game lines through this helper instead.
+ *
+ * SHORT ORDERS. This can only see lines that exist. Since 2026-12-08
+ * fulfillOrder() writes a PLACEHOLDER line (account_game_id null, never
+ * delivered) for every item it could not serve, so "any line undelivered"
+ * holds a short order back. Before, unserved items left no line and a
+ * buyer missing one game of two read as fully delivered here.
  */
 
 export interface DeliveryLine {

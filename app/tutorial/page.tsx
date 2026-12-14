@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Logo } from "@/components/Logo";
+import { ArrowLeftIcon, ChevronDownIcon } from "@/components/Icons";
+import { SiteFooter } from "@/components/SiteFooter";
+import { SiteHeader } from "@/components/SiteHeader";
 import { TutorialImage } from "@/components/TutorialImage";
 
 export const metadata: Metadata = {
@@ -20,16 +22,24 @@ const STEPS = [
 
 export default function TutorialPage() {
   return (
-    <main className="min-h-screen bg-dopamine text-ink p-6">
-      <div className="mx-auto w-full max-w-2xl space-y-8 py-8">
+    // Header and footer sit OUTSIDE <main> so they keep their banner and
+    // contentinfo landmarks. min-h-screen is the fallback for WebViews older
+    // than Chrome 108, which drop dvh.
+    <div className="bg-dopamine flex min-h-screen flex-col text-ink supports-[height:100dvh]:min-h-dvh">
+      <SiteHeader />
+
+      {/*
+        One grid, three children. Phones: intro, then the step nav as a sticky
+        horizontal strip, then the steps. Desktop: the same nav becomes a sticky
+        left-hand index beside the intro and steps.
+      */}
+      <main className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-8 px-4 pt-12 sm:px-6 sm:pt-20 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-x-20 lg:gap-y-14 lg:pt-24">
         {/* Header */}
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Logo size={24} />
-            <span className="font-semibold tracking-tight">GameShare</span>
-          </div>
-          <h1 className="text-xl font-semibold">How to Play — Setup Tutorial</h1>
-          <p className="text-sm text-ink-dim">
+        <div className="rise max-w-2xl space-y-5 lg:col-start-2 lg:row-start-1">
+          <h1 className="font-display text-balance text-[2.6rem] font-semibold leading-[1.02] sm:text-6xl">
+            How to Play — Setup Tutorial
+          </h1>
+          <p className="text-pretty text-[0.975rem] leading-relaxed text-ink-dim sm:text-lg">
             Follow these steps in order the first time you set up. Steps 4 and
             6 are marked <strong className="text-ink">every session</strong> —
             do those two every time you play, not just once.
@@ -39,14 +49,14 @@ export default function TutorialPage() {
         {/* Sticky step nav */}
         <nav
           aria-label="Tutorial steps"
-          className="sticky top-0 z-10 -mx-6 overflow-x-auto border-y border-line bg-[#1b0e2e]/95 px-6 py-2 backdrop-blur"
+          className="no-scrollbar sticky top-0 z-10 -mx-4 overflow-x-auto bg-[#1b0e2e]/85 px-4 py-2.5 shadow-[0_1px_0_rgb(199_184_236/0.1)] backdrop-blur-xl sm:-mx-6 sm:px-6 lg:top-10 lg:col-start-1 lg:row-span-2 lg:row-start-1 lg:mx-0 lg:self-start lg:overflow-visible lg:bg-transparent lg:p-0 lg:shadow-none lg:backdrop-blur-none"
         >
-          <ul className="flex w-max gap-2 text-xs">
+          <ul className="flex w-max gap-2 text-xs lg:w-auto lg:flex-col lg:gap-0.5 lg:text-sm">
             {STEPS.map((s) => (
               <li key={s.id}>
                 <a
                   href={`#${s.id}`}
-                  className="block whitespace-nowrap rounded border border-line px-2.5 py-1 text-ink-dim hover:border-accent hover:text-ink"
+                  className="flex min-h-11 items-center whitespace-nowrap rounded-full bg-white/[0.05] px-3.5 py-2 font-medium text-ink-dim shadow-[inset_0_0_0_1px_rgb(199_184_236/0.12)] transition-colors duration-300 hover:bg-white/[0.09] hover:text-ink lg:block lg:min-h-0 lg:rounded-xl lg:bg-transparent lg:px-3 lg:shadow-none"
                 >
                   {s.label}
                 </a>
@@ -55,16 +65,18 @@ export default function TutorialPage() {
           </ul>
         </nav>
 
+        <div className="max-w-2xl space-y-16 lg:col-start-2">
+
         {/* Step 1 */}
-        <section id="step-1" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">1. Download &amp; install Steam</h2>
-          <p className="text-sm text-ink-dim">
+        <section id="step-1" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">1. Download &amp; install Steam</h2>
+          <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
             Go to{" "}
             <a
               href="https://store.steampowered.com/about/"
               target="_blank"
               rel="noopener noreferrer"
-              className="text-accent-light hover:underline"
+              className="link"
             >
               store.steampowered.com
             </a>{" "}
@@ -79,9 +91,9 @@ export default function TutorialPage() {
         </section>
 
         {/* Step 2 */}
-        <section id="step-2" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">2. Log in with the provided account</h2>
-          <ol className="list-decimal space-y-3 pl-5 text-sm text-ink-dim">
+        <section id="step-2" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">2. Log in with the provided account</h2>
+          <ol className="list-decimal space-y-5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light sm:text-base">
             <li>
               Open Steam and click the <strong className="text-ink">+</strong>{" "}
               button to add an account.
@@ -103,15 +115,16 @@ export default function TutorialPage() {
             </li>
             <li>
               Steam will ask for a Steam Guard code. Go to our{" "}
-              <Link href="/" className="text-accent-light hover:underline">
+              <Link href="/" className="link">
                 lookup page
               </Link>
-              , enter your Shopee Order ID and Steam username, and click{" "}
+              , enter your Shopee Order ID, click{" "}
+              <strong className="text-ink">Check my order</strong>, then click{" "}
               <strong className="text-ink">Get Code</strong>.
               <TutorialImage
                 src="/tutorial/gameshare-code.png"
                 filename="gameshare-code.png"
-                caption="gameshare.space — enter your Order ID + Steam username, click Get Code"
+                caption="gameshare.space — enter your Order ID, click Check my order, then Get Code"
               />
             </li>
             <li>
@@ -123,16 +136,16 @@ export default function TutorialPage() {
               />
             </li>
           </ol>
-          <p className="rounded border border-line bg-surface-1 p-3 text-xs text-ink-dim">
+          <p className="well p-4 text-sm leading-relaxed text-ink-dim">
             Codes expire quickly — get a fresh one each time you log in, don&apos;t
             try to reuse an old one.
           </p>
         </section>
 
         {/* Step 3 */}
-        <section id="step-3" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">3. Install the game</h2>
-          <ol className="list-decimal space-y-3 pl-5 text-sm text-ink-dim">
+        <section id="step-3" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">3. Install the game</h2>
+          <ol className="list-decimal space-y-5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light sm:text-base">
             <li>
               Open your Library and click the game.
               <TutorialImage
@@ -161,13 +174,13 @@ export default function TutorialPage() {
         </section>
 
         {/* Step 4 — Disable Steam Cloud (why stated inline, per session) */}
-        <section id="step-4" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">
+        <section id="step-4" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">
             4. Disable Steam Cloud{" "}
-            <span className="text-sm font-normal text-bad">— every session</span>
+            <span className="pill pill--repeat ml-1 align-middle font-sans"><span className="sr-only">— </span>every session</span>
           </h2>
-          <p className="text-sm text-ink-dim">
-            <strong className="text-ink">Why this matters:</strong> this
+          <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
+            <strong className="text-ink">Why this matters:</strong>{" "}this
             account is shared with other buyers. If Steam Cloud stays on,
             whoever plays most recently has their save pushed to the cloud —
             which can silently{" "}
@@ -177,7 +190,7 @@ export default function TutorialPage() {
             . Turning it off before you play protects your progress and
             everyone else&apos;s.
           </p>
-          <ol className="list-decimal space-y-3 pl-5 text-sm text-ink-dim">
+          <ol className="list-decimal space-y-5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light sm:text-base">
             <li>
               Open Steam Settings and go to the Cloud section.
               <TutorialImage
@@ -223,27 +236,27 @@ export default function TutorialPage() {
             online. Turning updates off is a plain Steam setting - no patch, no
             third-party file.
           */}
-          <div className="space-y-2 rounded border border-line bg-surface-1 p-4">
-            <h3 className="text-sm font-semibold text-ink">
+          <div className="callout space-y-3 p-5 sm:p-6">
+            <h3 className="font-display text-lg font-semibold leading-snug text-ink">
               Also turn off automatic updates{" "}
-              <span className="font-normal text-ink-dim">— once, recommended</span>
+              <span className="pill pill--once ml-1 align-middle font-sans"><span className="sr-only">— </span>once, recommended</span>
             </h3>
-            <p className="text-sm text-ink-dim">
+            <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
               Steam will not launch a game that has an update waiting, and some
               games have to check in online again after they update. Turning
               automatic updates off keeps you playing offline without
               interruption.
             </p>
-            <ol className="list-decimal space-y-1 pl-5 text-sm text-ink-dim">
+            <ol className="list-decimal space-y-1.5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light">
               <li>
                 Right-click the game in your Library and choose{" "}
                 <strong className="text-ink">Properties</strong>.
               </li>
               <li>
-                Open the <strong className="text-ink">Updates</strong> tab.
+                Open the <strong className="text-ink">Updates</strong>{" "}tab.
               </li>
               <li>
-                Set <strong className="text-ink">Automatic Updates</strong> to{" "}
+                Set <strong className="text-ink">Automatic Updates</strong>{" "}to{" "}
                 <strong className="text-ink">
                   &ldquo;Only update this game when I launch it&rdquo;
                 </strong>
@@ -254,9 +267,9 @@ export default function TutorialPage() {
         </section>
 
         {/* Step 5 */}
-        <section id="step-5" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">5. Activate the game (first time only)</h2>
-          <ol className="list-decimal space-y-3 pl-5 text-sm text-ink-dim">
+        <section id="step-5" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">5. Activate the game (first time only)</h2>
+          <ol className="list-decimal space-y-5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light sm:text-base">
             <li>Once installed, click Play.</li>
             <li>
               Confirm you&apos;re launching on{" "}
@@ -270,24 +283,24 @@ export default function TutorialPage() {
             <li>
               Wait for the game to reach its main menu — this activates it on
               the account. Then close it with{" "}
-              <strong className="text-ink">Alt+F4</strong> and confirm the
+              <kbd className="kbd">Alt+F4</kbd> and confirm the
               exit prompt.
             </li>
           </ol>
         </section>
 
         {/* Step 6 — Play offline (full click path in the main step, per session) */}
-        <section id="step-6" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">
+        <section id="step-6" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">
             6. Play in Offline Mode{" "}
-            <span className="text-sm font-normal text-bad">— every session</span>
+            <span className="pill pill--repeat ml-1 align-middle font-sans"><span className="sr-only">— </span>every session</span>
           </h2>
-          <p className="text-sm text-ink-dim">
+          <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
             Once the game has finished downloading, go offline{" "}
             <strong className="text-ink">before every session</strong> — not
             just the first time.
           </p>
-          <ol className="list-decimal space-y-3 pl-5 text-sm text-ink-dim">
+          <ol className="list-decimal space-y-5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light sm:text-base">
             <li>
               Click <strong className="text-ink">&ldquo;Steam&rdquo;</strong>{" "}
               at the top-left corner of the Steam window.
@@ -321,7 +334,7 @@ export default function TutorialPage() {
               </div>
             </li>
           </ol>
-          <p className="rounded border border-line bg-surface-1 p-3 text-xs text-ink-dim">
+          <p className="well p-4 text-sm leading-relaxed text-ink-dim">
             Make sure the game isn&apos;t already open while you switch to
             offline mode — close it first, switch, then launch.
           </p>
@@ -337,19 +350,19 @@ export default function TutorialPage() {
             with "Remember me" never asks for a second code. This is plain Steam
             behaviour: no patch, no third-party file.
           */}
-          <div className="space-y-2 rounded border border-line bg-surface-1 p-4">
-            <h3 className="text-sm font-semibold text-ink">
+          <div className="callout space-y-3 p-5 sm:p-6">
+            <h3 className="font-display text-lg font-semibold leading-snug text-ink">
               Stay logged in{" "}
-              <span className="font-normal text-ink-dim">
-                — once, so you never need another code
+              <span className="pill pill--once ml-1 align-middle font-sans">
+                <span className="sr-only">— </span>once, so you never need another code
               </span>
             </h3>
-            <p className="text-sm text-ink-dim">
+            <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
               Set this up once and Steam will open straight into Offline Mode
               every time, already signed in. You should not need a Steam Guard
               code again on this PC.
             </p>
-            <ol className="list-decimal space-y-1 pl-5 text-sm text-ink-dim">
+            <ol className="list-decimal space-y-1.5 pl-6 text-[0.95rem] leading-relaxed text-ink-dim marker:font-mono marker:text-accent-light">
               <li>
                 When you log in, leave{" "}
                 <strong className="text-ink">&ldquo;Remember me&rdquo;</strong>{" "}
@@ -367,8 +380,8 @@ export default function TutorialPage() {
               </li>
             </ol>
           </div>
-          <div className="rounded border border-accent/40 bg-surface-1 p-4 text-center">
-            <p className="text-sm font-medium text-ink">
+          <div className="callout-accent space-y-4 p-5 text-center sm:p-6">
+            <p className="font-display text-xl font-semibold text-ink">
               That&apos;s it — you&apos;re all set. Enjoy the game!
             </p>
             <TutorialImage
@@ -380,12 +393,12 @@ export default function TutorialPage() {
         </section>
 
         {/* Step 7 — Troubleshooting (single block, not duplicated) */}
-        <section id="step-7" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">7. Troubleshooting</h2>
-          <p className="text-sm text-ink-dim">
+        <section id="step-7" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">7. Troubleshooting</h2>
+          <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
             Seeing &ldquo;Library locked&rdquo; or &ldquo;In use by a family
             member&rdquo;? Open the scenario that matches what you see.{" "}
-            <span className="text-ink-dim/70">
+            <span className="text-ink-dim/75">
               (A screenshot of this error, and one for each scenario below,
               will be added here later.)
             </span>
@@ -401,12 +414,12 @@ export default function TutorialPage() {
           */}
           <div
             id="denuvo"
-            className="scroll-mt-16 space-y-2 rounded border border-accent/40 bg-surface-1 p-4"
+            className="callout-accent scroll-mt-20 space-y-3 p-5 sm:p-6"
           >
-            <h3 className="text-sm font-semibold text-ink">
+            <h3 className="font-display text-lg font-semibold leading-snug text-ink">
               On some games the FIRST launch has to be online
             </h3>
-            <p className="text-sm text-ink-dim">
+            <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
               A few games check in once, online, the first time they run on your
               PC. You may see{" "}
               <em>
@@ -417,18 +430,21 @@ export default function TutorialPage() {
               <strong className="text-ink">wait for the main menu</strong>,
               close it, then go back offline (step 6).
             </p>
-            <p className="text-sm text-ink-dim">
-              This is a <strong className="text-ink">one-time</strong> step per
+            <p className="text-[0.95rem] leading-relaxed text-ink-dim sm:text-base">
+              This is a <strong className="text-ink">one-time</strong>{" "}step per
               PC. After it, the game runs offline forever on that PC — full steps
               in Scenario 5 below.
             </p>
           </div>
 
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 1 — This is my first time activating this game
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               <p>
                 Someone else on the account is currently playing a different
                 game. Wait until the account is free, then follow step 5
@@ -446,12 +462,15 @@ export default function TutorialPage() {
             </div>
           </details>
 
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 2 — I already activated this game before, and it&apos;s
               locked again
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               {/*
                 This used to say "get a fresh code and log in again". Corrected
                 2026-09-09: a locked library is NOT an auth failure, so a new
@@ -477,12 +496,15 @@ export default function TutorialPage() {
             </div>
           </details>
 
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 3 — I&apos;ve already set everything up and gone
               offline before, but it&apos;s still locked
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               <p>
                 Make sure you actually went offline (step 6) before opening
                 the game — if Steam is online, the account looks
@@ -497,11 +519,14 @@ export default function TutorialPage() {
             </div>
           </details>
 
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 4 — I can&apos;t log in at all
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               <p>
                 Double-check the username and password are exactly what we
                 gave you — not your own personal Steam account. If those are
@@ -528,19 +553,22 @@ export default function TutorialPage() {
             none of them fit. FACT-V 2026-09-09: 10 of our 48 catalogue games carry
             a Denuvo drm_notice on Steam.
           */}
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 5 — &ldquo;Steam is currently in Offline Mode. For the
               first launch go in Online Mode&rdquo;
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               <p>
                 This is normal and it is a{" "}
-                <strong className="text-ink">one-time</strong> step. A few games
+                <strong className="text-ink">one-time</strong>{" "}step. A few games
                 need to check in once, online, the first time they run on your
                 PC. After that they work offline forever on that PC.
               </p>
-              <ol className="list-decimal space-y-1 pl-5">
+              <ol className="list-decimal space-y-1.5 pl-6 marker:font-mono marker:text-accent-light">
                 <li>
                   Click <strong className="text-ink">&ldquo;Steam&rdquo;</strong>{" "}
                   at the top-left, then{" "}
@@ -563,7 +591,7 @@ export default function TutorialPage() {
                   normally from now on.
                 </li>
               </ol>
-              <p className="rounded border border-line bg-surface-2 p-3 text-xs">
+              <p className="rounded-xl bg-white/[0.04] p-3.5 text-sm shadow-[inset_0_0_0_1px_rgb(199_184_236/0.12)]">
                 <strong className="text-ink">Be quick while you are online.</strong>{" "}
                 Only one person can use the account at a time, so if someone else
                 is playing, one of you gets logged out. Go online, launch, reach
@@ -583,11 +611,14 @@ export default function TutorialPage() {
             for an update"). Launching the installed executable directly is plain
             Windows behaviour, not a patch or a bypass.
           */}
-          <details className="group rounded border border-line bg-surface-1 p-4">
-            <summary className="cursor-pointer text-sm font-medium text-ink">
+          <details className="disclosure group callout">
+            <summary className="flex cursor-pointer items-start justify-between gap-4 p-4 text-[0.95rem] font-medium leading-snug text-ink sm:p-5">
+              <span>
               Scenario 6 — Steam wants to update the game, but I&apos;m offline
+              </span>
+              <ChevronDownIcon size={18} className="chevron mt-0.5 shrink-0 text-ink-dim" />
             </summary>
-            <div className="mt-2 space-y-2 text-sm text-ink-dim">
+            <div className="space-y-3 px-4 pb-5 text-[0.95rem] leading-relaxed text-ink-dim sm:px-5">
               <p>
                 Steam will not launch a game with an update waiting. You have two
                 options.
@@ -601,13 +632,13 @@ export default function TutorialPage() {
                 the copy you already have.
               </p>
               <p>
-                <strong className="text-ink">Or update properly:</strong> go
+                <strong className="text-ink">Or update properly:</strong>{" "}go
                 online, let the update finish, launch once to the main menu, then
                 go back offline — the same routine as Scenario 5.
               </p>
-              <p className="rounded border border-line bg-surface-2 p-3 text-xs">
+              <p className="rounded-xl bg-white/[0.04] p-3.5 text-sm shadow-[inset_0_0_0_1px_rgb(199_184_236/0.12)]">
                 To stop this happening again, set the game&apos;s{" "}
-                <strong className="text-ink">Automatic Updates</strong> to
+                <strong className="text-ink">Automatic Updates</strong>{" "}to
                 &ldquo;Only update this game when I launch it&rdquo; — see step 4.
               </p>
             </div>
@@ -615,59 +646,59 @@ export default function TutorialPage() {
         </section>
 
         {/* Step 8 — FAQ */}
-        <section id="step-8" className="scroll-mt-16 space-y-3 border-t border-line pt-6">
-          <h2 className="text-lg font-semibold">8. FAQ</h2>
-          <dl className="space-y-3 text-sm">
-            <div>
+        <section id="step-8" className="scroll-mt-20 space-y-5 border-t border-hairline pt-10 first:border-t-0 first:pt-0">
+          <h2 className="font-display text-balance text-2xl font-semibold leading-tight sm:text-[2rem]">8. FAQ</h2>
+          <dl className="divide-y divide-hairline">
+            <div className="space-y-1.5 py-4 first:pt-0">
               <dt className="font-medium text-ink">
                 Can I play at the same time as another buyer?
               </dt>
-              <dd className="text-ink-dim">
+              <dd className="text-[0.95rem] leading-relaxed text-ink-dim">
                 No — this is a shared account. If two people try to play at
                 once, one gets logged out. Not a bug.
               </dd>
             </div>
-            <div>
+            <div className="space-y-1.5 py-4 first:pt-0">
               <dt className="font-medium text-ink">
                 My save is missing — what happened?
               </dt>
-              <dd className="text-ink-dim">
+              <dd className="text-[0.95rem] leading-relaxed text-ink-dim">
                 Almost always Steam Cloud was still on. See step 4 — disable
                 it every session to protect your progress.
               </dd>
             </div>
-            <div>
+            <div className="space-y-1.5 py-4 first:pt-0">
               <dt className="font-medium text-ink">
                 Do I need a new code every time I log in?
               </dt>
-              <dd className="text-ink-dim">
+              <dd className="text-[0.95rem] leading-relaxed text-ink-dim">
                 Yes. Get a fresh Steam Guard code from the{" "}
-                <Link href="/" className="text-accent-light hover:underline">
+                <Link href="/" className="link">
                   lookup page
                 </Link>{" "}
                 each time — old codes expire.
               </dd>
             </div>
-            <div>
+            <div className="space-y-1.5 py-4 first:pt-0">
               <dt className="font-medium text-ink">
                 Can I change the account password or turn off Steam Guard?
               </dt>
-              <dd className="text-ink-dim">
+              <dd className="text-[0.95rem] leading-relaxed text-ink-dim">
                 No — that locks everyone else out, including you next time.
                 See the{" "}
-                <Link href="/terms" className="text-accent-light hover:underline">
+                <Link href="/terms" className="link">
                   Terms &amp; Refund Policy
                 </Link>
                 .
               </dd>
             </div>
-            <div>
+            <div className="space-y-1.5 py-4 first:pt-0">
               <dt className="font-medium text-ink">
                 The account shows banned or unavailable — now what?
               </dt>
-              <dd className="text-ink-dim">
+              <dd className="text-[0.95rem] leading-relaxed text-ink-dim">
                 Message us on Shopee chat with your Order ID. See the{" "}
-                <Link href="/terms" className="text-accent-light hover:underline">
+                <Link href="/terms" className="link">
                   Refund Policy
                 </Link>{" "}
                 for the replacement/refund timeline.
@@ -682,12 +713,16 @@ export default function TutorialPage() {
             native-quality translation pass, not auto-translated copy on a
             page real paying customers rely on. Not built in this pass. */}
 
-        <div className="border-t border-line pt-6">
-          <Link href="/" className="text-sm text-accent-light hover:underline">
-            ← Back to lookup
+        <div className="border-t border-hairline pt-6">
+          <Link href="/" className="link-quiet no-underline">
+            <ArrowLeftIcon size={16} />
+            Back to lookup
           </Link>
         </div>
-      </div>
-    </main>
+        </div>
+      </main>
+
+      <SiteFooter />
+    </div>
   );
 }

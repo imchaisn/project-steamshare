@@ -285,6 +285,12 @@ Optional per-feature flags: `zoom`, `fit`, `pixel` (see the traps above).
 
 ## Shared block — append to every listing
 
+> ⚠️ **Stale — do not paste (noted 2026-12-08).** Steps 1–3 describe the pre-2026-09-05 manual flow
+> and the pre-2026-09-06 lookup: delivery is now automatic into Shopee chat, and the lookup takes the
+> **Order ID only** (no Steam username). It also names `gameshare.space`, and a site URL in a listing
+> description is a Shopee Listing Violation. `docs/listing-copy.md` is the upload source of truth and
+> already flags both problems; changing live listings is Chaison's call.
+
 ```
 ━━━━━━━━━━━━━━━━━━━━
 HOW IT WORKS
@@ -472,7 +478,7 @@ claim below still ships and still needs your sign-off.
 |---|---|
 | `100% ORIGINAL` | ✅ True — accounts hold legitimately purchased games |
 | ~~`ONLINE CO-OP`~~ | 🚫 **Banned outright (Chaison, 2026-09-06).** Removed from every banner. See the rule below. |
-| `24H DELIVERY` / `24 HOUR DELIVERY` ribbon | ⚠️ A promise, not a fact. Fulfilment is manual admin linking today, so 24h is only true if you actually action orders daily. Deliberately not "instant". |
+| `24H DELIVERY` / `24 HOUR DELIVERY` ribbon | ✅ True since 2026-09-05 — Shopee orders are fulfilled automatically (push webhook → chat delivery → auto-ship), not by manual admin linking. Still say 24-hour, deliberately not "instant": an unmapped listing, an exhausted supplier order or a Shopee outage can still hold an order for a human. *(Row corrected 2026-12-08; it used to say fulfilment was manual.)* |
 | `FREE DLC` (Dave, ETS2, Duckov, Dokimon) | ⚠️ **Only true if the account owns the DLC.** ETS2 alone has 108 DLC, mostly paid. If the accounts hold base games only, this is a false claim and a refund magnet. Confirm per account — I can swap the badge to `OFFLINE PLAY` on any banner where it doesn't hold. |
 | `FULL ACCOUNT` | ⚠️ **Arguably misleading.** Buyers get login credentials for a *shared* account and never get the authenticator or account ownership. In this market it reads as "credentials included, not a key", which is what you deliver — but it is the claim most likely to drive a "not as described" dispute. `STEAM OFFLINE` or `LOGIN INCLUDED` would be safer. Kept as-is for consistency with the banner you already approved — your call. |
 

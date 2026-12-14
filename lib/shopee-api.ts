@@ -268,114 +268,16 @@ export interface ShopeeOrderDetail {
 /* Order status                                                              */
 /* ------------------------------------------------------------------------ */
 
-/**
- * Statuses an order can only reach AFTER money changed hands.
- *
- * CONFIRMED — present in the OrderStatus enum transcribed from the doc page by
- * congminh1254/shopee-sdk src/schemas/order.ts: READY_TO_SHIP, PROCESSED,
- * SHIPPED, COMPLETED, IN_CANCEL.
- *
- * IN_CANCEL is in this set because it means "cancellation REQUESTED on a paid
- * order", not "cancelled". CANCELLED lives in NEVER_PAID_STATUSES instead.
- */
-const CONFIRMED_PAID_STATUSES = [
-  "READY_TO_SHIP",
-  "PROCESSED",
-  "SHIPPED",
-  "COMPLETED",
-  "IN_CANCEL",
-] as const;
-
-/**
- * Also post-payment, but sourced only from a second-tier transcription (the Go
- * bindings at pkg.go.dev/github.com/wjp-letgo/shopeego/order, which list the
- * same enum plus these three). Kept in a separate constant so the confidence
- * difference stays visible in the code rather than only in a comment.
- *
- * All three are post-payment by construction — you cannot retry a shipment,
- * confirm receipt of goods, or open a return on an order that was never paid —
- * so including them cannot cause the DANGEROUS direction of error (granting
- * account access to an unpaid order). The worst case is that a status we
- * include here does not exist, in which case nothing ever matches it.
- */
-const LIKELY_PAID_STATUSES = ["RETRY_SHIP", "TO_CONFIRM_RECEIVE", "TO_RETURN"] as const;
-
-const PAID_STATUSES: ReadonlySet<string> = new Set<string>([
-  ...CONFIRMED_PAID_STATUSES,
-  ...LIKELY_PAID_STATUSES,
-]);
-
-/**
- * Statuses that definitively mean "do not deliver".
- *
- * UNPAID and CANCELLED are in the confirmed enum. PENDING is the status the
- * request_order_status_pending flag opts us into: payment under verification,
- * explicitly NOT settled.
- */
-const NEVER_PAID_STATUSES: ReadonlySet<string> = new Set<string>([
-  "UNPAID",
-  "PENDING",
-  "CANCELLED",
-]);
-
-export type ShopeePaymentState = "paid" | "unpaid" | "cancelled" | "unknown_status";
-
-/**
- * Classify an order's payment state.
- *
- * HONESTY ABOUT WHAT IS AND IS NOT CONFIRMED. app/api/webhooks/shopee/route.ts
- * deliberately refused to guess this enum and said so in its docstring. This
- * function does not undo that discipline — it discharges part of it, and is
- * explicit about the part still outstanding:
- *
- *   - The enum values above ARE now sourced (see the two blocks above), not
- *     invented. But open.shopee.com blocks this environment, so they come from
- *     SDKs transcribing the doc page rather than from the page itself. That is
- *     one step removed from primary, which is exactly why an unrecognised
- *     status returns "unknown_status" instead of being optimistically bucketed.
- *   - The list is NOT proven exhaustive. Sources disagreed on the tail of the
- *     enum: INVOICE_PENDING appears in one transcription and not in the others.
- *     It is a Brazil-market invoicing state and is intentionally absent from
- *     BOTH sets here rather than guessed into one — a Malaysian shop should
- *     never see it, and if it ever appears it will surface as "unknown_status"
- *     and get looked at by a human.
- *   - So this function ALSO requires pay_time, whose doc description is
- *     unambiguous: "The time when the order status is updated from UNPAID to
- *     PAID". A status string we half-trust AND a timestamp Shopee only writes
- *     at payment is a much stronger conjunction than either signal alone.
- *
- * Net effect: "paid" requires BOTH a recognised paid status AND a pay_time.
- * Everything else degrades to a state the caller has to handle explicitly.
- */
-export function describePaymentState(detail: ShopeeOrderDetail): ShopeePaymentState {
-  const status = detail.orderStatus.trim().toUpperCase();
-
-  if (status === "CANCELLED") return "cancelled";
-  if (NEVER_PAID_STATUSES.has(status)) return "unpaid";
-  if (!PAID_STATUSES.has(status)) return "unknown_status";
-
-  // Recognised post-payment status but no pay_time: either Shopee withheld the
-  // optional field, or our reading of the status is wrong. Either way it is not
-  // a confident "paid", and this pipeline gives away a password on "paid", so
-  // it refuses rather than delivers.
-  if (detail.payTime === null || detail.payTime <= 0) return "unknown_status";
-
-  return "paid";
-}
-
-/**
- * Is this order actually paid? Thin wrapper over describePaymentState().
- *
- * Returns true ONLY for the confident case. Read describePaymentState()'s doc
- * comment before relying on this: `false` here means "not confidently paid",
- * which lumps together genuinely unpaid, cancelled, and "Shopee returned a
- * status string this file has never heard of". Callers that need to tell
- * "wait and retry" apart from "give up permanently" must call
- * describePaymentState() directly.
- */
-export function isOrderPaid(detail: ShopeeOrderDetail): boolean {
-  return describePaymentState(detail) === "paid";
-}
+// The classification lives in lib/shopee-order-status.ts so it can be tested
+// on bare `node --test` (this file cannot be loaded there: it imports through
+// the `@/` alias). Re-exported so existing imports keep working. READ THAT
+// FILE before touching the money gate: IN_CANCEL and TO_RETURN are
+// "disputed", not "paid", since 2026-12-08.
+export {
+  describePaymentState,
+  isOrderPaid,
+  type ShopeePaymentState,
+} from "@/lib/shopee-order-status";
 
 /* ------------------------------------------------------------------------ */
 /* Wire types                                                                */

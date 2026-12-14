@@ -1,6 +1,6 @@
 # Chat response playbook — protecting the Shopee CRR
 
-**Owner:** Chaison (sole operator) · **Written:** 2026-09-08 · **Updated:** 2026-09-13
+**Owner:** Chaison (sole operator) · **Written:** 2026-09-08 · **Updated:** 2026-09-13 (status corrected 2026-12-08)
 **Problem:** one human cannot watch Shopee chat around the clock, and Chat Response Rate (CRR)
 feeds shop standing and Preferred Seller eligibility.
 
@@ -11,11 +11,22 @@ feeds shop standing and Preferred Seller eligibility.
 > deterministic `validateReply()` (claim rules + credential + off-platform + length), with refunds
 > and complaints always getting a fixed acknowledgement plus a human — never generated text. Both
 > modes append a **⭐⭐⭐⭐⭐ rating ask** to a helpful reply to a buyer with a delivered order (Chaison's
-> ask, 2026-09-13), de-duped against the receipt nudge / 24h follow-up by scanning the thread for an
+> ask, 2026-09-13), de-duped against the receipt nudge / follow-up by scanning the thread for an
 > existing ⭐ ask. The §5 open question below is UNCHANGED — whether an API send counts toward CRR is
 > still unproven; the build is measured, not believed. Preview drafts with the Actions workflow's
-> dryRun✔ + ai✔ before switching `SHOPEE_CHAT_AI` on. **BUILT, NOT DEPLOYED, uncommitted; no live
-> send has happened.**
+> dryRun✔ + ai✔ before switching `SHOPEE_CHAT_AI` on.
+>
+> **Status, corrected 2026-12-08 — DEPLOYED, not "built, not deployed".** The responder was
+> committed and reached `master` (production) on 2026-09-13 (`b727aca`). From roughly late October to
+> 2026-12-05 it ran green while answering nothing: it read the OLDEST page of conversations, so
+> once the shop passed 50 conversations every new chat fell off the page. Fixed on `master`
+> 2026-12-05 (`70c3edb`, `direction: "older"`). Two things still to know: (1) the workflow asks for
+> every 15 minutes but GitHub has actually fired it roughly every **5–26 hours**, which is longer
+> than the ~12 h reply window — check the Actions run history, do not trust the cron line; (2)
+> whether replies are Claude-written depends on `SHOPEE_CHAT_AI` in Vercel, which this file cannot
+> see. The follow-up it de-dupes against is now the **72 h** check-in (no star count), not the old
+> 24 h star ask. The overnight branch of 2026-12-08 (not deployed) adds per-conversation failure
+> isolation and paged reads.
 
 **Read `research/2026-09-08-shopee-chat-response-rate.md` before trusting any number here.**
 Every CRR figure below is `UNSOURCED — MUST VERIFY`: Shopee's Seller Education pages are
@@ -284,9 +295,8 @@ defence is *knowing early*, not *answering automatically*.
 
 ## 7. Reduce the denominator — chats that should never happen
 
-- **The delivery message told every buyer to enter "Order ID + Username".** There has been no
-  username field since 2026-09-06. Fixed in the working tree, **not yet committed or
-  deployed** — so production is still sending buyers to hunt for a field that does not exist,
-  on every order. This is the single largest self-inflicted source of "where's my code?" chats.
-- **`/games` is written but untracked**, so S5's stock link 404s until it ships. Publish it
-  before putting S5 into rotation, or replace that link with a plain list of titles.
+- ~~**The delivery message told every buyer to enter "Order ID + Username".**~~ **Fixed and
+  live** — the delivery message now says "(enter the Order ID above)" (`buildDeliveryMessage()`,
+  `lib/fulfillment.ts`); there has been no username field since 2026-09-06.
+- ~~**`/games` is written but untracked**~~ — **live** since 2026-10-30 (`f62fcb1`, public
+  `/games` library with Buy links), so S5's stock link resolves.
